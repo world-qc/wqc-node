@@ -63,6 +63,22 @@ pub struct Bid {
     pub metrics_summary: Option<crate::infra::metrics::MetricsSummary>,
 }
 
+/// The capability bits this node puts in every bid. Every bid sets bit 10 and
+/// signs its capacity fields in `signature_v2`.
+pub fn bid_features(gates: &[String], config: &NodeConfig) -> u32 {
+    features::node_features(
+        gates,
+        config.tn_rates.is_some(),
+        features::SvCapability {
+            proves: config.sv_max_rows > 0,
+            dynamic: config.sv_dynamic,
+            state_outputs: config.sv_state_outputs,
+            segments: config.sv_segments,
+            wide: config.sv_wide,
+        },
+    ) | features::FEATURE_SIGNED_CAPACITY
+}
+
 /// Returns true when this node should participate in the bidding round.
 ///
 /// `supported_features` is derived from wqc-core `GET /gates` at node startup.
@@ -472,7 +488,9 @@ mod tests {
             work: None,
         };
         let key = config.signing_key.verifying_key();
-        let signed = crate::domain::features::FEATURE_SIGNED_CAPACITY | FEATURE_STANDARD_GATES;
+        // The bits `bid_client` sends: bit 10 is always among them.
+        let signed = bid_features(&["H".to_string()], &config);
+        assert_ne!(signed & crate::domain::features::FEATURE_SIGNED_CAPACITY, 0);
         let bid = build_signed_bid(&announcement, &config, 0, signed, None, None).expect("bid");
         assert_eq!(bid.max_bond_dim, 512);
         let sig_v2 = ed25519_dalek::Signature::from_slice(bid.signature_v2.as_deref().expect("v2"))
@@ -500,6 +518,23 @@ mod tests {
         let json = serde_json::to_value(&unsigned).expect("bid JSON");
         assert!(json.get("signature_v2").is_none());
         assert_eq!(json["max_bond_dim"], 512);
+    }
+
+    #[test]
+    fn the_bid_carries_the_bond_limit_core_reports() {
+        for (reported, want) in [(128usize, 128u32), (512, 512), (1 << 40, u32::MAX)] {
+            let mut config = test_config(28);
+            let info: crate::domain::models::CoreSystemInfo =
+                serde_json::from_value(serde_json::json!({
+                    "system_memory_used_kb": 0,
+                    "system_memory_total_kb": 0,
+                    "cpu_usage_percent": 0.0,
+                    "mps_max_bond_dim": reported,
+                }))
+                .expect("sysinfo");
+            config.apply_core_sysinfo(&info);
+            assert_eq!(config.max_bond_dim, want, "core reports χ {reported}");
+        }
     }
 
     #[test]
