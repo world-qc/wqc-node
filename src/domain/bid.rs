@@ -21,19 +21,29 @@ pub struct Bid {
     pub node_id: String,
     pub max_qubit_capability: u32,
     /// χ=128 MPS compact width for scalar slices. Omitted when 0.
-    /// Not part of the signed payload: the bid layout has no length prefix, so
+    /// Not in `serialize_bid_payload`: that layout has no length prefix, so
     /// appending a field would reject bids from nodes that do not send it.
+    /// `signature_v2` covers it when the bid sets capability bit 10.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub max_mps_qubits: u32,
-    /// Largest v2 leaf, in gate rows, this node proves. Omitted when 0; unsigned like
-    /// `max_mps_qubits`.
+    /// Largest v2 leaf, in gate rows, this node proves. Omitted when 0; signed in
+    /// `signature_v2` like `max_mps_qubits`.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub sv_max_rows: u64,
+    /// Largest χ this node's core runs. Omitted when 0; signed in `signature_v2`.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub max_bond_dim: u32,
     pub current_load_factors: u32,
     pub timestamp: i64,
     pub lottery_attempt: u64,
     #[serde(serialize_with = "serialize_bytes_as_base64")]
     pub signature: Vec<u8>,
+    /// Signature over [`serialize_bid_payload_v2`], when the bid sets capability bit 10.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_bytes_as_base64"
+    )]
+    pub signature_v2: Option<Vec<u8>>,
     #[serde(serialize_with = "serialize_bytes_as_base64")]
     pub lottery_proof: Vec<u8>,
     #[serde(serialize_with = "serialize_stake_as_string")]
@@ -98,10 +108,12 @@ pub fn build_signed_bid(
         // stops at this cap; a larger configured width uses the same ceiling.
         max_mps_qubits: u32::try_from(config.max_mps_qubits).unwrap_or(u32::MAX),
         sv_max_rows: config.sv_max_rows,
+        max_bond_dim: config.max_bond_dim,
         current_load_factors: current_load,
         timestamp,
         lottery_attempt,
         signature: Vec::new(),
+        signature_v2: None,
         lottery_proof,
         stake_amount: config.stake_amount.clone(),
         supported_features,
@@ -113,6 +125,13 @@ pub fn build_signed_bid(
 
     let payload = serialize_bid_payload(&bid);
     let signature = config.signing_key.sign(&payload).to_bytes().to_vec();
+    let signature_v2 = (supported_features & features::FEATURE_SIGNED_CAPACITY != 0).then(|| {
+        config
+            .signing_key
+            .sign(&serialize_bid_payload_v2(&bid))
+            .to_bytes()
+            .to_vec()
+    });
 
     let operator_payload =
         serialize_operator_bid_payload(&operator_id, &bid.node_id, &bid.task_id, &bid.stake_amount);
@@ -123,6 +142,7 @@ pub fn build_signed_bid(
 
     Some(Bid {
         signature,
+        signature_v2,
         operator_sig: Some(operator_sig),
         ..bid
     })
@@ -135,13 +155,23 @@ pub fn serialize_bid_payload(bid: &Bid) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.extend_from_slice(bid.task_id.as_bytes());
     payload.extend_from_slice(bid.node_id.as_bytes());
-    // max_mps_qubits and sv_max_rows stay out of this buffer. See the field comment on Bid.
+    // The capacity fields stay out of this buffer; serialize_bid_payload_v2 appends them.
     payload.extend_from_slice(&bid.max_qubit_capability.to_be_bytes());
     payload.extend_from_slice(&bid.current_load_factors.to_be_bytes());
     payload.extend_from_slice(&bid.timestamp.to_be_bytes());
     payload.extend_from_slice(&bid.lottery_attempt.to_be_bytes());
     payload.extend_from_slice(&bid.lottery_proof);
     payload.extend_from_slice(&bid.supported_features.to_be_bytes());
+    payload
+}
+
+/// Mirrors orchestrator `bid.SerializeBidPayloadV2`: [`serialize_bid_payload`] followed by
+/// `max_mps_qubits` (u32), `sv_max_rows` (u64) and `max_bond_dim` (u32), big-endian.
+pub fn serialize_bid_payload_v2(bid: &Bid) -> Vec<u8> {
+    let mut payload = serialize_bid_payload(bid);
+    payload.extend_from_slice(&bid.max_mps_qubits.to_be_bytes());
+    payload.extend_from_slice(&bid.sv_max_rows.to_be_bytes());
+    payload.extend_from_slice(&bid.max_bond_dim.to_be_bytes());
     payload
 }
 
@@ -250,6 +280,7 @@ mod tests {
             compute_timeout_secs: 300,
             tn_rates: None,
             sv_max_rows: 0,
+            max_bond_dim: 0,
             sv_dynamic: false,
             sv_state_outputs: false,
             sv_segments: false,
@@ -336,12 +367,14 @@ mod tests {
             node_id: "node-b".to_string(),
             max_qubit_capability: 25,
             max_mps_qubits: 2048,
-            // Unsigned, like max_mps_qubits: the expected payload below has neither.
+            // Like max_mps_qubits, only in the v2 payload: the one below has neither.
             sv_max_rows: 1 << 22,
+            max_bond_dim: 512,
             current_load_factors: 1,
             timestamp: 1_717_776_000,
             lottery_attempt: 7,
             signature: Vec::new(),
+            signature_v2: None,
             lottery_proof: vec![0xAA, 0xBB],
             stake_amount: BigInt::from(50_000),
             supported_features: supported,
@@ -371,6 +404,102 @@ mod tests {
         };
         let json = serde_json::to_value(&without).expect("bid JSON");
         assert!(json.get("sv_max_rows").is_none());
+    }
+
+    /// The same bid and bytes as orchestrator `TestSerializeBidPayloadV2Layout`.
+    #[test]
+    fn serialize_bid_payload_v2_matches_orchestrator() {
+        let bid = Bid {
+            task_id: "t".to_string(),
+            node_id: "n".to_string(),
+            max_qubit_capability: 20,
+            max_mps_qubits: 1638,
+            sv_max_rows: 262_144,
+            max_bond_dim: 512,
+            current_load_factors: 1,
+            timestamp: 2,
+            lottery_attempt: 3,
+            signature: Vec::new(),
+            signature_v2: None,
+            lottery_proof: vec![0xAA],
+            stake_amount: BigInt::from(0),
+            supported_features: crate::domain::features::FEATURE_SIGNED_CAPACITY
+                | FEATURE_STANDARD_GATES
+                | FEATURE_CUSTOM_UNITARY,
+            location: None,
+            operator_id: None,
+            operator_sig: None,
+            metrics_summary: None,
+        };
+        let hex: String = serialize_bid_payload_v2(&bid)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            concat!(
+                "746e",
+                "00000014",
+                "00000001",
+                "0000000000000002",
+                "0000000000000003",
+                "aa",
+                "00000403",
+                "00000666",
+                "0000000000040000",
+                "00000200"
+            )
+        );
+    }
+
+    #[test]
+    fn a_bid_with_bit_10_signs_its_capacity() {
+        use ed25519_dalek::Verifier;
+        let mut config = test_config(28);
+        config.operator_id = Some("op".to_string());
+        config.operator_signing_key = Some(SigningKey::from_bytes(&[1u8; 32]));
+        config.max_mps_qubits = 1638;
+        config.sv_max_rows = 4096;
+        config.max_bond_dim = 512;
+        let announcement = TaskAnnouncement {
+            task_id: "task-cap".to_string(),
+            global_qubit_count: 20,
+            required_features: FEATURE_STANDARD_GATES,
+            bid_difficulty: 0,
+            required_votes: 1,
+            nonce: 1,
+            deadline_secs: None,
+            work: None,
+        };
+        let key = config.signing_key.verifying_key();
+        let signed = crate::domain::features::FEATURE_SIGNED_CAPACITY | FEATURE_STANDARD_GATES;
+        let bid = build_signed_bid(&announcement, &config, 0, signed, None, None).expect("bid");
+        assert_eq!(bid.max_bond_dim, 512);
+        let sig_v2 = ed25519_dalek::Signature::from_slice(bid.signature_v2.as_deref().expect("v2"))
+            .expect("signature");
+        key.verify(&serialize_bid_payload_v2(&bid), &sig_v2)
+            .expect("signature_v2 covers the capacity fields");
+        let raised = Bid {
+            max_mps_qubits: 1 << 20,
+            ..bid
+        };
+        assert!(key
+            .verify(&serialize_bid_payload_v2(&raised), &sig_v2)
+            .is_err());
+
+        let unsigned = build_signed_bid(
+            &announcement,
+            &config,
+            0,
+            FEATURE_STANDARD_GATES,
+            None,
+            None,
+        )
+        .expect("bid");
+        assert!(unsigned.signature_v2.is_none());
+        let json = serde_json::to_value(&unsigned).expect("bid JSON");
+        assert!(json.get("signature_v2").is_none());
+        assert_eq!(json["max_bond_dim"], 512);
     }
 
     #[test]

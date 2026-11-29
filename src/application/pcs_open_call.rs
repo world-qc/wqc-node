@@ -122,6 +122,7 @@ mod tests {
             compute_timeout_secs: 300,
             tn_rates: None,
             sv_max_rows: 0,
+            max_bond_dim: 0,
             sv_dynamic: false,
             sv_state_outputs: false,
             sv_segments: false,

@@ -28,6 +28,10 @@ pub const FEATURE_SV_SEGMENTS: u32 = 1 << 8;
 /// basis states (`wqc_sv_stark::leaf::effective_rows`) against its `sv_max_rows`. Set with
 /// [`FEATURE_SV_STARK_V2`] when core reports `sv_max_qubits` of 20 or more.
 pub const FEATURE_SV_WIDE_LEAVES: u32 = 1 << 9;
+/// This node signs its capacity fields (`max_mps_qubits`, `sv_max_rows`, `max_bond_dim`) in
+/// the bid's `signature_v2`. The orchestrator refuses a bid with this bit unless
+/// `signature_v2` verifies.
+pub const FEATURE_SIGNED_CAPACITY: u32 = 1 << 10;
 
 /// What this node proves as v2 (sv-stark) leaves. The other two need `proves`.
 #[derive(Clone, Copy, Debug, Default)]

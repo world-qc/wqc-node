@@ -35,6 +35,7 @@ impl BidClient {
         announcement: TaskAnnouncement,
         orchestrator_peer_id: PeerId,
     ) -> anyhow::Result<()> {
+        // Every bid signs its capacity fields (bit 10, `signature_v2`).
         let supported_features = features::node_features(
             &self.state.supported_gates,
             self.config.tn_rates.is_some(),
@@ -45,7 +46,7 @@ impl BidClient {
                 segments: self.config.sv_segments,
                 wide: self.config.sv_wide,
             },
-        );
+        ) | features::FEATURE_SIGNED_CAPACITY;
         if !bid::should_bid_on(&announcement, &self.config, supported_features) {
             tracing::debug!(
                 "[P2P Bid] Skipping task_id={} (capability/feature mismatch, supported_features=0x{:x})",

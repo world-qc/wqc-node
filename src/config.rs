@@ -27,6 +27,9 @@ pub struct NodeConfig {
     pub max_qubits: usize,
     /// Compact width whose χ=128 MPS workspace fits the same budget. Scalar bids.
     pub max_mps_qubits: usize,
+    /// Largest χ the core runs (`mps_max_bond_dim` in `/sysinfo`, the core's
+    /// `WQC_MPS_MAX_BOND_DIM`); 0 until core answers. Advertised, signed, in bids.
+    pub max_bond_dim: u32,
     /// Effective WQC memory budget (GiB) after host / optional VRAM caps.
     pub max_memory_gib: f64,
     /// Operator request from `WQC_MAX_MEMORY_GB` (`None` = unset → host−reserve).
@@ -300,6 +303,7 @@ impl NodeConfig {
             compute_timeout_secs,
             tn_rates: None,
             sv_max_rows: 0,
+            max_bond_dim: 0,
             sv_dynamic: false,
             sv_state_outputs: false,
             sv_segments: false,
@@ -327,6 +331,7 @@ impl NodeConfig {
 
     /// After core `/sysinfo`: if WebGPU is active, take `min(RAM, VRAM−reserve)` for bids.
     pub fn apply_core_sysinfo(&mut self, info: &CoreSystemInfo) {
+        self.max_bond_dim = u32::try_from(info.mps_max_bond_dim).unwrap_or(u32::MAX);
         self.tn_rates = TnRates::from_sysinfo(info.tn_seconds_per_byte, info.tn_seconds_per_flop);
         match self.tn_rates {
             Some(r) => tracing::info!(
