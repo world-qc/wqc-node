@@ -183,7 +183,7 @@ Task ingress and results use **P2P only**—there is no `/submit` or webhook end
 
 - **Rust**: 1.95+ (see `AGENTS.md`)
 - **`wqc-core`**: reachable at `WQC_CORE_URL`
-- **RAM / VRAM**: `WQC_MAX_MEMORY_GB` sizes the RAM side of advertised qubit capability (unset = host−reserve). With WebGPU, bids also take `min` with core adapter VRAM (see env table). Advanced: `export WQC_MPS_MAX_BOND_DIM=…` before starting core affects accuracy ceiling (see [`wqc-core` `doc/tn-engine.md`](https://github.com/world-qc/wqc-core/blob/main/doc/tn-engine.md))
+- **RAM / VRAM**: `WQC_MAX_MEMORY_GB` sizes the RAM side of advertised qubit capability (unset = host−reserve). With WebGPU, bids also take `min` with core adapter VRAM (see env table). Advanced: `export WQC_MPS_MAX_BOND_DIM=…` before starting core lowers this node's χ limit (512 when unset); core refuses a task asking for more, which then goes to another node. It does not change accuracy: core never truncates a result (see [`wqc-core` `doc/tn-engine.md`](https://github.com/world-qc/wqc-core/blob/main/doc/tn-engine.md))
 
 ## Contributing
 
