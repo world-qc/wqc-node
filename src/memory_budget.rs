@@ -1,7 +1,8 @@
 //! Dense statevector memory envelope: `2^n × 16` bytes (matches wqc-core / orchestrator Gas).
 
 pub const DENSE_AMPLITUDE_BYTES: u64 = 16;
-/// Bond used to advertise scalar MPS width. Matches `WQC_MPS_MAX_BOND_DIM` default.
+/// Bond at which `max_mps_qubits` is measured: wqc-core's default χ for a task
+/// that names none, and the χ the orchestrator scales from (`N·χ²/128²`).
 pub const MPS_BOND_DIM: u64 = 128;
 /// Bytes per site at bond χ: `χ × 2 × χ × 16` (complex64) = `χ² × 32`.
 pub const MPS_SITE_FACTOR_BYTES: u64 = 32;
