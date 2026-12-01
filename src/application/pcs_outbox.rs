@@ -16,6 +16,10 @@ const DEFAULT_RETRY_INTERVAL_SECS: u64 = 30;
 /// Jobs the orchestrator never asked for are dropped after this long: the node
 /// lost the proof-winner draw, so its retained proof is dead weight.
 const DEFAULT_UNREQUESTED_TTL_SECS: i64 = 6 * 3600;
+/// Jobs the orchestrator asked for are dropped after this long. It waits for a leaf PCS
+/// for `WQC_PCS_TIMEOUT_SECS` (2 h by default) and then has the composer build it, after
+/// which it rejects a delivery (`slice … has no proof winner yet`) on every retry.
+const DEFAULT_REQUESTED_TTL_SECS: i64 = 6 * 3600;
 /// Window for the retained proof to appear when a request beats the result ACK path.
 const RETAINED_PROOF_LOOKUP_ATTEMPTS: u32 = 10;
 const RETAINED_PROOF_LOOKUP_DELAY: Duration = Duration::from_millis(500);
@@ -55,6 +59,16 @@ fn is_cas_hash_mismatch(err: &anyhow::Error) -> bool {
 fn oversize_error(len: usize) -> Option<anyhow::Error> {
     (len > MAX_LARGE_BODY)
         .then(|| anyhow::anyhow!("PCS size: bundle of {len} bytes is over the 32 MiB limit"))
+}
+
+/// Whether a pending job of this age is past its TTL.
+fn job_expired(requested: bool, age_secs: i64, unrequested_ttl: i64, requested_ttl: i64) -> bool {
+    age_secs
+        >= if requested {
+            requested_ttl
+        } else {
+            unrequested_ttl
+        }
 }
 
 fn pcs_refuse_reason(err: &anyhow::Error) -> String {
@@ -534,13 +548,18 @@ pub fn spawn_retry_loop(state: Arc<AppState>) {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_UNREQUESTED_TTL_SECS);
+    let requested_ttl_secs = std::env::var("WQC_PCS_REQUESTED_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_REQUESTED_TTL_SECS);
 
     tokio::spawn(async move {
         let interval = Duration::from_secs(interval_secs);
         tracing::info!(
-            "[PCS Outbox] Retry loop started (interval={}s, unrequested_ttl={}s)",
+            "[PCS Outbox] Retry loop started (interval={}s, unrequested_ttl={}s, requested_ttl={}s)",
             interval_secs,
-            unrequested_ttl_secs
+            unrequested_ttl_secs,
+            requested_ttl_secs
         );
 
         loop {
@@ -574,8 +593,38 @@ pub fn spawn_retry_loop(state: Arc<AppState>) {
                     }
                 };
 
+                if job.requested
+                    && job_expired(
+                        true,
+                        now - entry.created_at,
+                        unrequested_ttl_secs,
+                        requested_ttl_secs,
+                    )
+                {
+                    if let Err(e) = state.storage.delete_pending_pcs_by_id(entry.id) {
+                        tracing::error!(
+                            "[PCS Outbox] Failed to drop expired sub_task_id={}: {}",
+                            entry.sub_task_id,
+                            e
+                        );
+                    } else {
+                        tracing::warn!(
+                            "[PCS Outbox] Dropped sub_task_id={} after {} attempt(s): older than {}s, the orchestrator no longer waits for it",
+                            entry.sub_task_id,
+                            entry.attempts,
+                            requested_ttl_secs
+                        );
+                    }
+                    continue;
+                }
+
                 if !job.requested {
-                    if now - entry.created_at >= unrequested_ttl_secs {
+                    if job_expired(
+                        false,
+                        now - entry.created_at,
+                        unrequested_ttl_secs,
+                        requested_ttl_secs,
+                    ) {
                         if let Err(e) = state.storage.delete_pending_pcs_by_id(entry.id) {
                             tracing::error!(
                                 "[PCS Outbox] Failed to prune unrequested sub_task_id={}: {}",
@@ -656,6 +705,15 @@ mod tests {
         assert!(oversize_error(MAX_LARGE_BODY).is_none());
         let reason = pcs_refuse_reason(&oversize_error(MAX_LARGE_BODY + 1).expect("over"));
         assert!(reason.contains("over the 32 MiB limit"), "{reason}");
+    }
+
+    #[test]
+    fn a_requested_job_expires_too() {
+        let (unreq, req) = (6 * 3600, 3 * 3600);
+        assert!(!job_expired(true, req - 1, unreq, req));
+        assert!(job_expired(true, req, unreq, req));
+        assert!(!job_expired(false, req, unreq, req));
+        assert!(job_expired(false, unreq, unreq, req));
     }
 
     #[test]
