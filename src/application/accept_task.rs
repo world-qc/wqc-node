@@ -210,6 +210,7 @@ pub async fn accept_compute_task(
         task.request.parent_task_id.as_deref(),
         task.budget.as_ref(),
     );
+    let watched = task.clone();
     if state.enqueue(task).await.is_err() {
         state.pending_tasks.fetch_sub(1, Ordering::SeqCst);
         state
@@ -219,6 +220,7 @@ pub async fn accept_compute_task(
             .release(&sub_task_id);
         return Err(AcceptTaskError::QueueFull);
     }
+    crate::application::worker::watch_queue_deadline(state.clone(), &watched);
 
     Ok(())
 }

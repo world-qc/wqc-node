@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use libp2p_stream::Control;
 use tokio::sync::mpsc;
 
-use crate::application::ports::TaskIngress;
+use crate::application::ports::{ResultSink, TaskIngress};
 use crate::config::NodeConfig;
 use crate::domain::models::ComputeTask;
 use crate::domain::pcs::PcsOpenCall;
@@ -27,6 +27,9 @@ pub struct AppState {
     pub open_call_cache: tokio::sync::Mutex<HashMap<String, PcsOpenCall>>,
     /// Work budgets bid on and budgeted sub-tasks held.
     pub work: std::sync::Mutex<WorkLedger>,
+    /// Where results go; set once at startup, before any task is accepted. A
+    /// sub-task reported as failed at its deadline goes there too.
+    pub result_sink: std::sync::OnceLock<Arc<dyn ResultSink>>,
 }
 
 #[async_trait]

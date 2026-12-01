@@ -38,12 +38,19 @@ async fn process_task(state: Arc<AppState>, result_sink: Arc<dyn ResultSink>, ta
     let task_id = task.request.task_id.clone();
     let pubkey = task.orchestrator_pubkey.clone();
 
-    tracing::info!("Worker: Starting task {}", task_id);
-    state
+    if !state
         .work
         .lock()
         .expect("work ledger")
-        .start(&task_id, std::time::Instant::now());
+        .start(&task_id, std::time::Instant::now())
+    {
+        tracing::info!(
+            "Worker: Skipping task {} (reported as failed at its deadline)",
+            task_id
+        );
+        return;
+    }
+    tracing::info!("Worker: Starting task {}", task_id);
     let waited = if task.accepted_at_ms == 0 {
         std::time::Duration::ZERO
     } else {
@@ -77,18 +84,7 @@ async fn process_task(state: Arc<AppState>, result_sink: Arc<dyn ResultSink>, ta
         },
         Err(e) => {
             tracing::error!("Task {} failed: {}", task_id, e);
-            TaskResultPayload {
-                task_id: task_id.clone(),
-                status: "error".to_string(),
-                result_type: String::new(),
-                complex_result: None,
-                sample_result: None,
-                expectation_result: None,
-                proof: None,
-                error: Some(failure_reason(&e)),
-                execution_time_ms: None,
-                work_report: None,
-            }
+            failure_payload(&task_id, failure_reason(&e))
         }
     };
 
@@ -118,6 +114,74 @@ async fn process_task(state: Arc<AppState>, result_sink: Arc<dyn ResultSink>, ta
     state.pending_tasks.fetch_sub(1, Ordering::SeqCst);
     state.work.lock().expect("work ledger").release(&task_id);
     tracing::info!("Worker: Finished task {}", task_id);
+}
+
+fn failure_payload(task_id: &str, reason: String) -> TaskResultPayload {
+    TaskResultPayload {
+        task_id: task_id.to_string(),
+        status: "error".to_string(),
+        result_type: String::new(),
+        complex_result: None,
+        sample_result: None,
+        expectation_result: None,
+        proof: None,
+        error: Some(reason),
+        execution_time_ms: None,
+        work_report: None,
+    }
+}
+
+/// Reports `task` as failed when its deadline passes while it waits in the
+/// queue. The worker runs one sub-task at a time and checks the deadline only
+/// when it takes one, which may be after the orchestrator has timed it out:
+/// a sub-task queued behind a long one would then be penalized. Nothing to do
+/// without a deadline.
+pub fn watch_queue_deadline(state: Arc<AppState>, task: &ComputeTask) {
+    let Some(deadline_secs) = task.deadline_secs() else {
+        return;
+    };
+    let waited_ms = if task.accepted_at_ms == 0 {
+        0
+    } else {
+        unix_now_ms().saturating_sub(task.accepted_at_ms)
+    };
+    let left = std::time::Duration::from_millis(
+        (u64::from(deadline_secs) * 1000).saturating_sub(waited_ms),
+    );
+    let task = task.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(left).await;
+        let task_id = task.request.task_id.clone();
+        if !state
+            .work
+            .lock()
+            .expect("work ledger")
+            .expire_waiting(&task_id)
+        {
+            return;
+        }
+        let reason = format!("deadline passed after {deadline_secs}s in the node queue");
+        tracing::warn!("Task {} failed: {}", task_id, reason);
+        crate::infra::metrics::record_task_status("error");
+        if let Err(e) = state
+            .storage
+            .update_status(&task.orchestrator_pubkey, &task_id, "failed")
+        {
+            tracing::error!("Storage update failed for task {}: {}", task_id, e);
+        }
+        state.pending_tasks.fetch_sub(1, Ordering::SeqCst);
+        match state.result_sink.get() {
+            Some(sink) => {
+                if let Err(e) = sink
+                    .send_result(&task, failure_payload(&task_id, reason))
+                    .await
+                {
+                    tracing::error!("Result delivery failed for task {}: {}", task_id, e);
+                }
+            }
+            None => tracing::error!("No result sink to report task {}", task_id),
+        }
+    });
 }
 
 /// Orchestrator-facing failure text. Includes the cause chain, not only the outer context.
