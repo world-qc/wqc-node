@@ -44,11 +44,36 @@ fn is_pcs_memory_refuse(err: &anyhow::Error) -> bool {
     msg.contains("PCS memory:") && msg.contains("policy=refuse")
 }
 
-/// A 4xx from core's `/leaf_pcs` (413 for a body over its limit, 400 for a proof it
-/// cannot read, 422 for one it cannot build from): the same request fails again, so
-/// retrying would hold the orchestrator until its PCS timeout.
+const LEAF_PCS_ERROR_STATUS: &str = "wqc-core leaf_pcs error status: ";
+/// Statuses of core's `/leaf_pcs` that the same request gets again: 400 for a proof it
+/// cannot read, 413 for a body over its limit, 422 for one it cannot build from. Other
+/// 4xx, such as 408 or 429 from a proxy in between, may pass and are retried.
+const LEAF_PCS_PERMANENT_STATUSES: [&str; 3] = ["400", "413", "422"];
+
+/// Whether this line is core refusing a `/leaf_pcs` request for good. Retrying such a
+/// request would hold the orchestrator until its PCS timeout.
+fn is_leaf_pcs_client_error_line(line: &str) -> bool {
+    line.split_once(LEAF_PCS_ERROR_STATUS)
+        .is_some_and(|(_, rest)| {
+            LEAF_PCS_PERMANENT_STATUSES
+                .iter()
+                .any(|s| rest.starts_with(s))
+        })
+}
+
 fn is_leaf_pcs_client_error(err: &anyhow::Error) -> bool {
-    format!("{err:#}").contains("wqc-core leaf_pcs error status: 4")
+    format!("{err:#}")
+        .lines()
+        .any(is_leaf_pcs_client_error_line)
+}
+
+/// Whether a failed `/leaf_pcs` call refuses the job for good, so the node reports a
+/// refusal and drops the job. An open call also fails for good on a CAS proof whose
+/// hash does not match.
+fn is_permanent_pcs_error(err: &anyhow::Error, open_call: bool) -> bool {
+    is_pcs_memory_refuse(err)
+        || is_leaf_pcs_client_error(err)
+        || (open_call && is_cas_hash_mismatch(err))
 }
 
 fn is_cas_hash_mismatch(err: &anyhow::Error) -> bool {
@@ -61,14 +86,48 @@ fn oversize_error(len: usize) -> Option<anyhow::Error> {
         .then(|| anyhow::anyhow!("PCS size: bundle of {len} bytes is over the 32 MiB limit"))
 }
 
-/// Whether a pending job of this age is past its TTL.
-fn job_expired(requested: bool, age_secs: i64, unrequested_ttl: i64, requested_ttl: i64) -> bool {
-    age_secs
-        >= if requested {
-            requested_ttl
-        } else {
-            unrequested_ttl
-        }
+/// What the retry loop does with a pending job.
+#[derive(Debug, PartialEq, Eq)]
+enum RetryAction {
+    /// Requested, but older than the orchestrator waits: drop it.
+    DropExpired,
+    /// Never requested and past its TTL: this node lost the proof-winner draw.
+    PruneUnrequested,
+    /// Never requested yet: keep it for a request.
+    Wait,
+    /// Requested: build and deliver.
+    Deliver,
+}
+
+fn retry_action(requested: bool, age_secs: i64, ttls: &OutboxTtls) -> RetryAction {
+    match (requested, requested && age_secs >= ttls.requested_secs) {
+        (true, true) => RetryAction::DropExpired,
+        (true, false) => RetryAction::Deliver,
+        (false, _) if age_secs >= ttls.unrequested_secs => RetryAction::PruneUnrequested,
+        (false, _) => RetryAction::Wait,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OutboxTtls {
+    unrequested_secs: i64,
+    requested_secs: i64,
+}
+
+/// A positive number of seconds from `name`, or `default` when it is unset, unparsable,
+/// zero or negative. A TTL of zero would drop every job before its first delivery.
+fn positive_secs_env<T: std::str::FromStr + PartialOrd + Default>(name: &str, default: T) -> T {
+    parse_positive_secs(std::env::var(name).ok().as_deref(), default)
+}
+
+fn parse_positive_secs<T: std::str::FromStr + PartialOrd + Default>(
+    value: Option<&str>,
+    default: T,
+) -> T {
+    value
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|v| *v > T::default())
+        .unwrap_or(default)
 }
 
 fn pcs_refuse_reason(err: &anyhow::Error) -> String {
@@ -78,7 +137,7 @@ fn pcs_refuse_reason(err: &anyhow::Error) -> String {
             l.contains("PCS memory:")
                 || l.contains("PCS size:")
                 || l.contains("CAS leaf proof hash mismatch")
-                || l.contains("wqc-core leaf_pcs error status: 4")
+                || is_leaf_pcs_client_error_line(l)
         })
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -401,11 +460,7 @@ async fn try_build_and_deliver(
                     Err(e) if is_core_down_error(&e) => {
                         return Ok(DeliverOutcome::SkippedCoreDown);
                     }
-                    Err(e)
-                        if is_pcs_memory_refuse(&e)
-                            || is_cas_hash_mismatch(&e)
-                            || is_leaf_pcs_client_error(&e) =>
-                    {
+                    Err(e) if is_permanent_pcs_error(&e, true) => {
                         return report_permanent_refusal(
                             state.clone(),
                             orchestrator_pubkey,
@@ -422,7 +477,7 @@ async fn try_build_and_deliver(
                     Err(e) if is_core_down_error(&e) => {
                         return Ok(DeliverOutcome::SkippedCoreDown);
                     }
-                    Err(e) if is_pcs_memory_refuse(&e) || is_leaf_pcs_client_error(&e) => {
+                    Err(e) if is_permanent_pcs_error(&e, false) => {
                         return report_permanent_refusal(
                             state.clone(),
                             orchestrator_pubkey,
@@ -540,26 +595,23 @@ async fn report_permanent_refusal(
 }
 
 pub fn spawn_retry_loop(state: Arc<AppState>) {
-    let interval_secs = std::env::var("WQC_PCS_RETRY_INTERVAL_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_RETRY_INTERVAL_SECS);
-    let unrequested_ttl_secs = std::env::var("WQC_PCS_UNREQUESTED_TTL_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_UNREQUESTED_TTL_SECS);
-    let requested_ttl_secs = std::env::var("WQC_PCS_REQUESTED_TTL_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_REQUESTED_TTL_SECS);
+    let interval_secs =
+        positive_secs_env("WQC_PCS_RETRY_INTERVAL_SECS", DEFAULT_RETRY_INTERVAL_SECS);
+    let ttls = OutboxTtls {
+        unrequested_secs: positive_secs_env(
+            "WQC_PCS_UNREQUESTED_TTL_SECS",
+            DEFAULT_UNREQUESTED_TTL_SECS,
+        ),
+        requested_secs: positive_secs_env("WQC_PCS_REQUESTED_TTL_SECS", DEFAULT_REQUESTED_TTL_SECS),
+    };
 
     tokio::spawn(async move {
         let interval = Duration::from_secs(interval_secs);
         tracing::info!(
             "[PCS Outbox] Retry loop started (interval={}s, unrequested_ttl={}s, requested_ttl={}s)",
             interval_secs,
-            unrequested_ttl_secs,
-            requested_ttl_secs
+            ttls.unrequested_secs,
+            ttls.requested_secs
         );
 
         loop {
@@ -593,38 +645,27 @@ pub fn spawn_retry_loop(state: Arc<AppState>) {
                     }
                 };
 
-                if job.requested
-                    && job_expired(
-                        true,
-                        now - entry.created_at,
-                        unrequested_ttl_secs,
-                        requested_ttl_secs,
-                    )
-                {
-                    if let Err(e) = state.storage.delete_pending_pcs_by_id(entry.id) {
-                        tracing::error!(
-                            "[PCS Outbox] Failed to drop expired sub_task_id={}: {}",
-                            entry.sub_task_id,
-                            e
-                        );
-                    } else {
-                        tracing::warn!(
-                            "[PCS Outbox] Dropped sub_task_id={} after {} attempt(s): older than {}s, the orchestrator no longer waits for it",
-                            entry.sub_task_id,
-                            entry.attempts,
-                            requested_ttl_secs
-                        );
+                match retry_action(job.requested, now - entry.created_at, &ttls) {
+                    RetryAction::Deliver => {}
+                    RetryAction::Wait => continue,
+                    RetryAction::DropExpired => {
+                        if let Err(e) = state.storage.delete_pending_pcs_by_id(entry.id) {
+                            tracing::error!(
+                                "[PCS Outbox] Failed to drop expired sub_task_id={}: {}",
+                                entry.sub_task_id,
+                                e
+                            );
+                        } else {
+                            tracing::warn!(
+                                "[PCS Outbox] Dropped sub_task_id={} after {} attempt(s): older than {}s, the orchestrator no longer waits for it",
+                                entry.sub_task_id,
+                                entry.attempts,
+                                ttls.requested_secs
+                            );
+                        }
+                        continue;
                     }
-                    continue;
-                }
-
-                if !job.requested {
-                    if job_expired(
-                        false,
-                        now - entry.created_at,
-                        unrequested_ttl_secs,
-                        requested_ttl_secs,
-                    ) {
+                    RetryAction::PruneUnrequested => {
                         if let Err(e) = state.storage.delete_pending_pcs_by_id(entry.id) {
                             tracing::error!(
                                 "[PCS Outbox] Failed to prune unrequested sub_task_id={}: {}",
@@ -637,8 +678,8 @@ pub fn spawn_retry_loop(state: Arc<AppState>) {
                                 entry.sub_task_id
                             );
                         }
+                        continue;
                     }
-                    continue;
                 }
 
                 match try_build_and_deliver(
@@ -709,35 +750,67 @@ mod tests {
 
     #[test]
     fn a_requested_job_expires_too() {
-        let (unreq, req) = (6 * 3600, 3 * 3600);
-        assert!(!job_expired(true, req - 1, unreq, req));
-        assert!(job_expired(true, req, unreq, req));
-        assert!(!job_expired(false, req, unreq, req));
-        assert!(job_expired(false, unreq, unreq, req));
+        let ttls = OutboxTtls {
+            unrequested_secs: 6 * 3600,
+            requested_secs: 3 * 3600,
+        };
+        let req = ttls.requested_secs;
+        assert_eq!(retry_action(true, req - 1, &ttls), RetryAction::Deliver);
+        assert_eq!(retry_action(true, req, &ttls), RetryAction::DropExpired);
+        assert_eq!(retry_action(false, req, &ttls), RetryAction::Wait);
+        assert_eq!(
+            retry_action(false, ttls.unrequested_secs, &ttls),
+            RetryAction::PruneUnrequested
+        );
+    }
+
+    #[test]
+    fn a_ttl_of_zero_or_less_keeps_the_default() {
+        for v in [None, Some("0"), Some("-5"), Some("x")] {
+            assert_eq!(parse_positive_secs(v, 21600i64), 21600, "{v:?}");
+        }
+        assert_eq!(parse_positive_secs(Some(" 60 "), 21600i64), 60);
+        assert_eq!(parse_positive_secs(Some("0"), 30u64), 30);
+    }
+
+    fn core_error(status: &str) -> anyhow::Error {
+        anyhow::anyhow!("wqc-core leaf_pcs error status: {status} - body")
+            .context("Failed to build leaf PCS")
     }
 
     #[test]
     fn a_core_client_error_is_a_permanent_refusal() {
-        let too_large = anyhow::anyhow!(
-            "wqc-core leaf_pcs error status: 413 Payload Too Large - Failed to buffer the request body: length limit exceeded"
-        );
-        assert!(is_leaf_pcs_client_error(&too_large));
-        let reason = pcs_refuse_reason(&too_large);
-        assert!(reason.contains("413"), "{reason}");
-        assert!(is_leaf_pcs_client_error(&anyhow::anyhow!(
-            "wqc-core leaf_pcs error status: 422 Unprocessable Entity - bad child"
-        )));
-        // A core error on its side may pass; it is retried.
-        assert!(!is_leaf_pcs_client_error(&anyhow::anyhow!(
-            "wqc-core leaf_pcs error status: 503 Service Unavailable - busy"
-        )));
+        for status in [
+            "400 Bad Request",
+            "413 Payload Too Large",
+            "422 Unprocessable Entity",
+        ] {
+            let err = core_error(status);
+            // Both the winner and the open-call path refuse it.
+            assert!(is_permanent_pcs_error(&err, false), "{status}");
+            assert!(is_permanent_pcs_error(&err, true), "{status}");
+            let reason = pcs_refuse_reason(&err);
+            assert!(reason.contains(&status[..3]), "{reason}");
+        }
+        // A timeout, a rate limit or a core error on its side may pass; they are retried.
+        for status in [
+            "408 Request Timeout",
+            "429 Too Many Requests",
+            "503 Service Unavailable",
+        ] {
+            let err = core_error(status);
+            assert!(!is_permanent_pcs_error(&err, false), "{status}");
+            assert!(!is_permanent_pcs_error(&err, true), "{status}");
+        }
     }
 
     #[test]
     fn cas_hash_mismatch_is_permanent_refuse_reason() {
         let want = sha256_hex(b"a");
         let err = cas_client::verify_cas_blob(b"b", &want).unwrap_err();
-        assert!(is_cas_hash_mismatch(&err));
+        assert!(is_permanent_pcs_error(&err, true));
+        // A winner builds from its own proof, which has no CAS hash to mismatch.
+        assert!(!is_permanent_pcs_error(&err, false));
         let reason = pcs_refuse_reason(&err);
         assert!(reason.contains("hash mismatch"));
     }

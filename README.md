@@ -133,7 +133,7 @@ WQC_P2P_LISTEN_PORT: "4002"
 | `WQC_RESULT_RETRY_INTERVAL_SECS` | no | `5` | Background interval for retrying undelivered P2P results. |
 | `WQC_PCS_RETRY_INTERVAL_SECS` | no | `30` | Background interval for retrying requested-but-undelivered leaf PCS bundles. |
 | `WQC_PCS_UNREQUESTED_TTL_SECS` | no | `21600` | Drop a retained proof after this long with no PCS request (this node lost the proof-winner draw). |
-| `WQC_PCS_REQUESTED_TTL_SECS` | no | `21600` | Drop a requested leaf PCS job after this long. The orchestrator stops waiting for it after its PCS timeout (2 h by default) and rejects later deliveries. |
+| `WQC_PCS_REQUESTED_TTL_SECS` | no | `21600` | Drop a requested leaf PCS job after this long. The orchestrator stops waiting for it after its PCS timeout (2 h by default) and rejects later deliveries. For this and the two rows above, `0` or a negative value keeps the default. |
 | `WQC_CHALLENGER_RPC_URL` | no | unset = off | L2 JSON-RPC of a SettlementV4 deployment. Turns on the challenger: after delivering a v2 leaf, the node checks its task's on-chain settlement during the challenge window against the evidence the orchestrator publishes (receipt with its payees and their signed payout bindings as fixed at finalize, root, wrap chain and leaves; wqc-docs `spec/zk-SNARK.md` §11.6). |
 | `WQC_CHALLENGER_SETTLEMENT` | with the RPC URL | — | SettlementV4 address. |
 | `WQC_CHALLENGER_CHAIN_ID` | with the RPC URL | — | L2 chain id (the payout bindings' chain). |
