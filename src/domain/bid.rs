@@ -64,7 +64,8 @@ pub struct Bid {
 }
 
 /// The capability bits this node puts in every bid. Every bid sets bit 10 and
-/// signs its capacity fields in `signature_v2`.
+/// signs its capacity fields in `signature_v2`, and sets bit 11: the node keeps a
+/// dispatch's `deadline_secs`.
 pub fn bid_features(gates: &[String], config: &NodeConfig) -> u32 {
     features::node_features(
         gates,
@@ -77,6 +78,7 @@ pub fn bid_features(gates: &[String], config: &NodeConfig) -> u32 {
             wide: config.sv_wide,
         },
     ) | features::FEATURE_SIGNED_CAPACITY
+        | features::FEATURE_DISPATCH_DEADLINE
 }
 
 /// Returns true when this node should participate in the bidding round.
@@ -491,6 +493,10 @@ mod tests {
         // The bits `bid_client` sends: bit 10 is always among them.
         let signed = bid_features(&["H".to_string()], &config);
         assert_ne!(signed & crate::domain::features::FEATURE_SIGNED_CAPACITY, 0);
+        assert_ne!(
+            signed & crate::domain::features::FEATURE_DISPATCH_DEADLINE,
+            0
+        );
         let bid = build_signed_bid(&announcement, &config, 0, signed, None, None).expect("bid");
         assert_eq!(bid.max_bond_dim, 512);
         let sig_v2 = ed25519_dalek::Signature::from_slice(bid.signature_v2.as_deref().expect("v2"))

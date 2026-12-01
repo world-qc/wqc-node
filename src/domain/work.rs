@@ -2,7 +2,7 @@
 //! announced sub-task before both its own timeout and the orchestrator's
 //! deadline, given everything it already holds or has bid on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -60,18 +60,19 @@ pub struct Budget {
 }
 
 /// How long the node may wait for core on a sub-task it accepted `waited`
-/// ago: its own timeout, or what is left of the orchestrator's deadline when
-/// that is shorter. `None` when the deadline has already passed.
+/// ago: its own timeout, or what is left of the orchestrator's deadline
+/// (`deadline_secs` from dispatch) when that is shorter. `None` when the
+/// deadline has already passed.
 pub fn compute_timeout(
     own_secs: u64,
-    budget: Option<&Budget>,
+    deadline_secs: Option<u32>,
     waited: Duration,
 ) -> Option<Duration> {
     let own = Duration::from_secs(own_secs);
-    match budget {
+    match deadline_secs {
         None => Some(own),
-        Some(b) => {
-            let left = Duration::from_secs(u64::from(b.deadline_secs)).checked_sub(waited)?;
+        Some(d) => {
+            let left = Duration::from_secs(u64::from(d)).checked_sub(waited)?;
             (!left.is_zero()).then(|| own.min(left))
         }
     }
@@ -104,6 +105,9 @@ pub struct WorkLedger {
     announced: HashMap<String, (Budget, Instant)>,
     reserved: HashMap<String, (f64, Instant)>,
     held: HashMap<String, Held>,
+    /// Held sub-tasks reported as failed at their deadline before the worker
+    /// started them; the worker skips them.
+    expired: HashSet<String>,
 }
 
 impl WorkLedger {
@@ -191,9 +195,29 @@ impl WorkLedger {
         );
     }
 
-    pub fn start(&mut self, sub_task_id: &str, now: Instant) {
+    /// Marks a sub-task started, unless it was reported as failed at its
+    /// deadline: then it returns false and the worker skips it.
+    pub fn start(&mut self, sub_task_id: &str, now: Instant) -> bool {
+        if self.expired.remove(sub_task_id) {
+            return false;
+        }
         if let Some(h) = self.held.get_mut(sub_task_id) {
             h.started = Some(now);
+        }
+        true
+    }
+
+    /// At a sub-task's deadline: if the worker has not started it, stop
+    /// holding it, so the worker skips it, and return true for the caller to
+    /// report the failure. False once it has started or finished.
+    pub fn expire_waiting(&mut self, sub_task_id: &str) -> bool {
+        match self.held.get(sub_task_id) {
+            Some(h) if h.started.is_none() => {
+                self.held.remove(sub_task_id);
+                self.expired.insert(sub_task_id.to_string());
+                true
+            }
+            _ => false,
         }
     }
 
@@ -297,30 +321,45 @@ mod tests {
     }
 
     #[test]
+    fn a_sub_task_expires_only_while_it_waits() {
+        let now = Instant::now();
+        let mut ledger = WorkLedger::default();
+        ledger.hold("queued", None, None);
+        ledger.hold("running", None, None);
+        assert!(ledger.start("running", now));
+        // At their deadlines: the queued one is reported, the running one is not.
+        assert!(ledger.expire_waiting("queued"));
+        assert!(!ledger.expire_waiting("running"));
+        assert!(!ledger.expire_waiting("queued"), "reported once");
+        assert_eq!(
+            ledger.queued_secs(now, 30.0),
+            30.0,
+            "only the running one counts"
+        );
+        // The worker skips the reported one and then forgets it.
+        assert!(!ledger.start("queued", now));
+        assert!(ledger.start("queued", now));
+    }
+
+    #[test]
     fn waits_for_core_until_what_is_left_of_the_deadline() {
-        let budget = Budget {
-            deadline_secs: 120,
-            expected_secs: 1.0,
-        };
+        let budget = Some(120);
         let zero = Duration::ZERO;
         assert_eq!(
-            compute_timeout(300, Some(&budget), zero),
+            compute_timeout(300, budget, zero),
             Some(Duration::from_secs(120))
         );
         assert_eq!(
-            compute_timeout(60, Some(&budget), zero),
+            compute_timeout(60, budget, zero),
             Some(Duration::from_secs(60))
         );
         // 100 s in the queue leave 20 s.
         assert_eq!(
-            compute_timeout(300, Some(&budget), Duration::from_secs(100)),
+            compute_timeout(300, budget, Duration::from_secs(100)),
             Some(Duration::from_secs(20))
         );
         // The deadline has passed.
-        assert_eq!(
-            compute_timeout(300, Some(&budget), Duration::from_secs(120)),
-            None
-        );
+        assert_eq!(compute_timeout(300, budget, Duration::from_secs(120)), None);
         assert_eq!(
             compute_timeout(300, None, Duration::from_secs(1000)),
             Some(Duration::from_secs(300))

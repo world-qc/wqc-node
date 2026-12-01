@@ -27,6 +27,8 @@ pub async fn handle_dispatch_stream(
     verify_dispatch_signature(&message.sub_task, &message.signature, orchestrator_pubkey)
         .map_err(|e| anyhow::anyhow!("dispatch rejected: {e}"))?;
 
+    let deadline_secs =
+        (message.sub_task.deadline_secs > 0).then_some(message.sub_task.deadline_secs);
     let request = message.sub_task.into_compute_request(&config.peer_id);
     let budget = state
         .work
@@ -34,14 +36,15 @@ pub async fn handle_dispatch_stream(
         .expect("work ledger")
         .budget(&parent_task_id);
 
-    accept_task::accept_compute_task(&state, request, orchestrator_pubkey, budget)
+    accept_task::accept_compute_task(&state, request, orchestrator_pubkey, budget, deadline_secs)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     tracing::info!(
-        "[P2P Dispatch] Accepted sub_task_id={} parent_task_id={}",
+        "[P2P Dispatch] Accepted sub_task_id={} parent_task_id={} deadline_secs={:?}",
         sub_task_id,
-        parent_task_id
+        parent_task_id,
+        deadline_secs
     );
     Ok(())
 }

@@ -133,6 +133,7 @@ pub async fn accept_compute_task(
     mut request: ComputeRequest,
     orchestrator_pubkey: &str,
     budget: Option<Budget>,
+    dispatch_deadline_secs: Option<u32>,
 ) -> Result<(), AcceptTaskError> {
     let limit = compact_qubit_limit(
         &request.output_mode,
@@ -169,6 +170,7 @@ pub async fn accept_compute_task(
         orchestrator_pubkey: orchestrator_pubkey.to_string(),
         budget,
         accepted_at_ms: unix_now_ms(),
+        dispatch_deadline_secs,
     };
 
     if let Some(existing) = state
@@ -208,6 +210,7 @@ pub async fn accept_compute_task(
         task.request.parent_task_id.as_deref(),
         task.budget.as_ref(),
     );
+    let watched = task.clone();
     if state.enqueue(task).await.is_err() {
         state.pending_tasks.fetch_sub(1, Ordering::SeqCst);
         state
@@ -217,6 +220,7 @@ pub async fn accept_compute_task(
             .release(&sub_task_id);
         return Err(AcceptTaskError::QueueFull);
     }
+    crate::application::worker::watch_queue_deadline(state.clone(), &watched);
 
     Ok(())
 }
@@ -259,7 +263,30 @@ mod tests {
             orchestrator_pubkey: "orch-pubkey".to_string(),
             budget: None,
             accepted_at_ms: 0,
+            dispatch_deadline_secs: None,
         }
+    }
+
+    #[test]
+    fn the_dispatch_deadline_wins_over_the_announced_one() {
+        let mut task = sample_task("s");
+        assert_eq!(task.deadline_secs(), None);
+        task.budget = Some(Budget {
+            deadline_secs: 300,
+            expected_secs: 1.0,
+        });
+        assert_eq!(task.deadline_secs(), Some(300));
+        task.dispatch_deadline_secs = Some(60);
+        assert_eq!(task.deadline_secs(), Some(60));
+        task.budget = None;
+        assert_eq!(task.deadline_secs(), Some(60));
+        // A task stored before this field existed reads without it.
+        let mut json = serde_json::to_value(&task).expect("ser");
+        json.as_object_mut()
+            .unwrap()
+            .remove("dispatch_deadline_secs");
+        let old: ComputeTask = serde_json::from_value(json).expect("de");
+        assert_eq!(old.deadline_secs(), None);
     }
 
     #[test]
@@ -306,5 +333,146 @@ mod tests {
         let mut other = sample_task("sub-1");
         other.request.circuit_id = "other-circuit".to_string();
         assert!(!dispatch_payload_matches(&sample_task("sub-1"), &other));
+    }
+
+    struct RecordingSink(std::sync::Mutex<Vec<crate::domain::models::TaskResultPayload>>);
+
+    #[async_trait::async_trait]
+    impl crate::application::ports::ResultSink for RecordingSink {
+        async fn send_result(
+            &self,
+            _task: &ComputeTask,
+            payload: crate::domain::models::TaskResultPayload,
+        ) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(payload);
+            Ok(())
+        }
+    }
+
+    fn test_config() -> crate::config::NodeConfig {
+        crate::config::NodeConfig {
+            peer_id: "node-a".to_string(),
+            core_url: String::new(),
+            max_qubits: 28,
+            max_mps_qubits: 2048,
+            max_memory_gib: 16.0,
+            requested_memory_gib: Some(16.0),
+            host_total_memory_bytes: 32 * 1024 * 1024 * 1024,
+            memory_cap_source: crate::memory_budget::MemoryCapSource::Ram,
+            vram_budget_gib: None,
+            compute_timeout_secs: 300,
+            tn_rates: None,
+            sv_max_rows: 0,
+            max_bond_dim: 0,
+            sv_dynamic: false,
+            sv_state_outputs: false,
+            sv_segments: false,
+            sv_wide: false,
+            work_budget_margin: 0.5,
+            work_overhead_secs: 5.0,
+            work_unknown_secs: 30.0,
+            pcs_timeout_secs: 7200,
+            signing_key: ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]),
+            bootstrap_urls: vec![],
+            bootstrap_source_url: None,
+            bootstrap_peers: vec![],
+            p2p_listen_port: 0,
+            p2p_idle_timeout_secs: 60,
+            http_port: 0,
+            database_url: String::new(),
+            stake_amount: num_bigint::BigInt::from(0),
+            orchestrator_peer_id: None,
+            orchestrator_public_key: None,
+            operator_id: None,
+            operator_signing_key: None,
+            challenger: None,
+        }
+    }
+
+    /// A node with no worker running: accepted sub-tasks stay queued.
+    fn idle_state() -> (
+        Arc<AppState>,
+        Arc<RecordingSink>,
+        tokio::sync::mpsc::Receiver<ComputeTask>,
+    ) {
+        crate::infra::metrics::init();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let config = test_config();
+        let state = Arc::new(AppState {
+            task_sender: tx,
+            pending_tasks: std::sync::atomic::AtomicUsize::new(0),
+            core_client: Arc::new(crate::infra::core_client::WqcCoreClient::new(
+                "http://127.0.0.1:1",
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(1),
+            )),
+            http_client: reqwest::Client::new(),
+            config,
+            supported_gates: vec!["H".to_string()],
+            storage: crate::infra::storage::Storage::new(":memory:").unwrap(),
+            p2p_stream_control: tokio::sync::Mutex::new(None),
+            open_call_cache: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            work: std::sync::Mutex::new(Default::default()),
+            result_sink: std::sync::OnceLock::new(),
+        });
+        let sink = Arc::new(RecordingSink(std::sync::Mutex::new(vec![])));
+        let as_sink: Arc<dyn crate::application::ports::ResultSink> = sink.clone();
+        let _ = state.result_sink.set(as_sink);
+        (state, sink, rx)
+    }
+
+    fn valid_request(task_id: &str) -> ComputeRequest {
+        let mut request = sample_task(task_id).request;
+        request.circuit[0].params = serde_json::json!(0);
+        request
+    }
+
+    #[tokio::test]
+    async fn an_accepted_sub_task_still_queued_is_reported_failed_at_the_dispatch_deadline() {
+        let (state, sink, _rx) = idle_state();
+        let request = valid_request("queued");
+        accept_compute_task(&state, request, "orch-pubkey", None, Some(1))
+            .await
+            .expect("accept");
+        assert_eq!(state.pending_tasks.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+        let sent = sink.0.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].task_id, "queued");
+        assert_eq!(sent[0].status, "error");
+        assert!(sent[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("deadline passed after 1s in the node queue"));
+        assert_eq!(state.pending_tasks.load(Ordering::SeqCst), 0);
+        assert!(state.storage.get_pending_tasks().unwrap().is_empty());
+        // The worker skips it when it gets there.
+        assert!(!state
+            .work
+            .lock()
+            .unwrap()
+            .start("queued", std::time::Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn a_sub_task_the_worker_started_is_not_reported_at_the_deadline() {
+        let (state, sink, _rx) = idle_state();
+        let request = valid_request("running");
+        accept_compute_task(&state, request, "orch-pubkey", None, Some(1))
+            .await
+            .expect("accept");
+        assert!(state
+            .work
+            .lock()
+            .unwrap()
+            .start("running", std::time::Instant::now()));
+
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+        assert!(sink.0.lock().unwrap().is_empty());
+        assert_eq!(state.pending_tasks.load(Ordering::SeqCst), 1);
     }
 }

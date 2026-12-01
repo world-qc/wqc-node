@@ -32,6 +32,9 @@ pub const FEATURE_SV_WIDE_LEAVES: u32 = 1 << 9;
 /// the bid's `signature_v2`. The orchestrator refuses a bid with this bit unless
 /// `signature_v2` verifies.
 pub const FEATURE_SIGNED_CAPACITY: u32 = 1 << 10;
+/// This node reads `deadline_secs` in a dispatch and reports a sub-task as failed, rather
+/// than compute it, once that deadline has passed in its queue (docs `p2p-protocols.md` §6).
+pub const FEATURE_DISPATCH_DEADLINE: u32 = 1 << 11;
 
 /// What this node proves as v2 (sv-stark) leaves. The other two need `proves`.
 #[derive(Clone, Copy, Debug, Default)]

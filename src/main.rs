@@ -87,7 +87,11 @@ async fn main() -> anyhow::Result<()> {
         p2p_stream_control: tokio::sync::Mutex::new(None),
         open_call_cache: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         work: std::sync::Mutex::new(Default::default()),
+        result_sink: std::sync::OnceLock::new(),
     });
+    let result_sink: Arc<dyn application::ports::ResultSink> =
+        Arc::new(P2pResultSink::new(shared_state.clone()));
+    let _ = shared_state.result_sink.set(result_sink.clone());
 
     for task in pending_from_db {
         // Restored work occupies the worker like new work.
@@ -96,11 +100,9 @@ async fn main() -> anyhow::Result<()> {
             task.request.parent_task_id.as_deref(),
             task.budget.as_ref(),
         );
+        worker::watch_queue_deadline(shared_state.clone(), &task);
         tx.send(task).await?;
     }
-
-    let result_sink: Arc<dyn application::ports::ResultSink> =
-        Arc::new(P2pResultSink::new(shared_state.clone()));
 
     tokio::spawn(worker::start_worker(shared_state.clone(), result_sink, rx));
 

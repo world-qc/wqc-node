@@ -545,6 +545,7 @@ mod tests {
             orchestrator_pubkey: "orch-pubkey".to_string(),
             budget: None,
             accepted_at_ms: 0,
+            dispatch_deadline_secs: None,
         }
     }
 
