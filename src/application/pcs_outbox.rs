@@ -40,6 +40,13 @@ fn is_pcs_memory_refuse(err: &anyhow::Error) -> bool {
     msg.contains("PCS memory:") && msg.contains("policy=refuse")
 }
 
+/// A 4xx from core's `/leaf_pcs` (413 for a body over its limit, 400 for a proof it
+/// cannot read, 422 for one it cannot build from): the same request fails again, so
+/// retrying would hold the orchestrator until its PCS timeout.
+fn is_leaf_pcs_client_error(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("wqc-core leaf_pcs error status: 4")
+}
+
 fn is_cas_hash_mismatch(err: &anyhow::Error) -> bool {
     format!("{err:#}").contains("CAS leaf proof hash mismatch")
 }
@@ -57,6 +64,7 @@ fn pcs_refuse_reason(err: &anyhow::Error) -> String {
             l.contains("PCS memory:")
                 || l.contains("PCS size:")
                 || l.contains("CAS leaf proof hash mismatch")
+                || l.contains("wqc-core leaf_pcs error status: 4")
         })
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -379,7 +387,11 @@ async fn try_build_and_deliver(
                     Err(e) if is_core_down_error(&e) => {
                         return Ok(DeliverOutcome::SkippedCoreDown);
                     }
-                    Err(e) if is_pcs_memory_refuse(&e) || is_cas_hash_mismatch(&e) => {
+                    Err(e)
+                        if is_pcs_memory_refuse(&e)
+                            || is_cas_hash_mismatch(&e)
+                            || is_leaf_pcs_client_error(&e) =>
+                    {
                         return report_permanent_refusal(
                             state.clone(),
                             orchestrator_pubkey,
@@ -396,7 +408,7 @@ async fn try_build_and_deliver(
                     Err(e) if is_core_down_error(&e) => {
                         return Ok(DeliverOutcome::SkippedCoreDown);
                     }
-                    Err(e) if is_pcs_memory_refuse(&e) => {
+                    Err(e) if is_pcs_memory_refuse(&e) || is_leaf_pcs_client_error(&e) => {
                         return report_permanent_refusal(
                             state.clone(),
                             orchestrator_pubkey,
@@ -644,6 +656,23 @@ mod tests {
         assert!(oversize_error(MAX_LARGE_BODY).is_none());
         let reason = pcs_refuse_reason(&oversize_error(MAX_LARGE_BODY + 1).expect("over"));
         assert!(reason.contains("over the 32 MiB limit"), "{reason}");
+    }
+
+    #[test]
+    fn a_core_client_error_is_a_permanent_refusal() {
+        let too_large = anyhow::anyhow!(
+            "wqc-core leaf_pcs error status: 413 Payload Too Large - Failed to buffer the request body: length limit exceeded"
+        );
+        assert!(is_leaf_pcs_client_error(&too_large));
+        let reason = pcs_refuse_reason(&too_large);
+        assert!(reason.contains("413"), "{reason}");
+        assert!(is_leaf_pcs_client_error(&anyhow::anyhow!(
+            "wqc-core leaf_pcs error status: 422 Unprocessable Entity - bad child"
+        )));
+        // A core error on its side may pass; it is retried.
+        assert!(!is_leaf_pcs_client_error(&anyhow::anyhow!(
+            "wqc-core leaf_pcs error status: 503 Service Unavailable - busy"
+        )));
     }
 
     #[test]
