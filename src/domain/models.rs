@@ -151,6 +151,18 @@ pub struct ComputeTask {
     /// before this field existed.
     #[serde(default)]
     pub accepted_at_ms: u64,
+    /// `deadline_secs` from the dispatch, when the orchestrator sent one (capability bit 11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_deadline_secs: Option<u32>,
+}
+
+impl ComputeTask {
+    /// Seconds from acceptance the orchestrator allows: the dispatch's deadline, or else
+    /// the one announced with the work this node bid on. `None` when neither came.
+    pub fn deadline_secs(&self) -> Option<u32> {
+        self.dispatch_deadline_secs
+            .or(self.budget.as_ref().map(|b| b.deadline_secs))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

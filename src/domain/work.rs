@@ -60,18 +60,19 @@ pub struct Budget {
 }
 
 /// How long the node may wait for core on a sub-task it accepted `waited`
-/// ago: its own timeout, or what is left of the orchestrator's deadline when
-/// that is shorter. `None` when the deadline has already passed.
+/// ago: its own timeout, or what is left of the orchestrator's deadline
+/// (`deadline_secs` from dispatch) when that is shorter. `None` when the
+/// deadline has already passed.
 pub fn compute_timeout(
     own_secs: u64,
-    budget: Option<&Budget>,
+    deadline_secs: Option<u32>,
     waited: Duration,
 ) -> Option<Duration> {
     let own = Duration::from_secs(own_secs);
-    match budget {
+    match deadline_secs {
         None => Some(own),
-        Some(b) => {
-            let left = Duration::from_secs(u64::from(b.deadline_secs)).checked_sub(waited)?;
+        Some(d) => {
+            let left = Duration::from_secs(u64::from(d)).checked_sub(waited)?;
             (!left.is_zero()).then(|| own.min(left))
         }
     }
@@ -298,29 +299,23 @@ mod tests {
 
     #[test]
     fn waits_for_core_until_what_is_left_of_the_deadline() {
-        let budget = Budget {
-            deadline_secs: 120,
-            expected_secs: 1.0,
-        };
+        let budget = Some(120);
         let zero = Duration::ZERO;
         assert_eq!(
-            compute_timeout(300, Some(&budget), zero),
+            compute_timeout(300, budget, zero),
             Some(Duration::from_secs(120))
         );
         assert_eq!(
-            compute_timeout(60, Some(&budget), zero),
+            compute_timeout(60, budget, zero),
             Some(Duration::from_secs(60))
         );
         // 100 s in the queue leave 20 s.
         assert_eq!(
-            compute_timeout(300, Some(&budget), Duration::from_secs(100)),
+            compute_timeout(300, budget, Duration::from_secs(100)),
             Some(Duration::from_secs(20))
         );
         // The deadline has passed.
-        assert_eq!(
-            compute_timeout(300, Some(&budget), Duration::from_secs(120)),
-            None
-        );
+        assert_eq!(compute_timeout(300, budget, Duration::from_secs(120)), None);
         assert_eq!(
             compute_timeout(300, None, Duration::from_secs(1000)),
             Some(Duration::from_secs(300))

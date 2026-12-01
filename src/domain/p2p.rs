@@ -87,6 +87,10 @@ pub struct SubTask {
     /// With `sv_leaf_rows`: the segment of the whole circuit this sub-task proves.
     #[serde(default)]
     pub sv_segment: Option<crate::domain::models::SvSegment>,
+    /// Seconds from dispatch after which the orchestrator times this sub-task out, less its
+    /// slack. 0 when absent: the orchestrator sends it only to nodes with capability bit 11.
+    #[serde(default)]
+    pub deadline_secs: u32,
 }
 
 /// Mirrors orchestrator `bid.SerializeAnnouncementPayload` byte layout exactly.
@@ -234,6 +238,11 @@ pub fn serialize_dispatch_payload(sub_task: &SubTask) -> Result<Vec<u8>, String>
             payload.extend_from_slice(&c.to_be_bytes());
         }
         payload.extend_from_slice(&seg.index.to_be_bytes());
+    }
+    // Present only when set, last, as u32 big-endian: a dispatch without it stays
+    // byte-identical, and an old node rejects the signature of one with it.
+    if sub_task.deadline_secs != 0 {
+        payload.extend_from_slice(&sub_task.deadline_secs.to_be_bytes());
     }
 
     Ok(payload)
@@ -688,6 +697,32 @@ mod tests {
         expected.extend_from_slice(&0u32.to_be_bytes()); // mps_site_order_len
         expected.extend_from_slice(&0u32.to_be_bytes()); // security_level_len
         assert_eq!(payload, expected);
+    }
+
+    #[test]
+    fn serialize_dispatch_payload_appends_the_deadline_last() {
+        let seg = SubTask {
+            task_id: "s".to_string(),
+            sv_leaf_rows: 64,
+            sv_segment: Some(crate::domain::models::SvSegment {
+                cuts: vec![3],
+                index: 1,
+            }),
+            ..Default::default()
+        };
+        let without = serialize_dispatch_payload(&seg).expect("serialize");
+        let with = serialize_dispatch_payload(&SubTask {
+            deadline_secs: 105,
+            ..seg.clone()
+        })
+        .expect("serialize");
+        // A dispatch without a deadline keeps its bytes; one with it ends in the deadline.
+        let mut expected = without.clone();
+        expected.extend_from_slice(&105u32.to_be_bytes());
+        assert_eq!(with, expected);
+        let json = r#"{"task_id":"s","parent_task_id":"p","circuit_id":"c","qubit_count":1,"original_qubit_count":1,"slice_id":"0","required_votes":2,"deadline_secs":105}"#;
+        let read: SubTask = serde_json::from_str(json).expect("json");
+        assert_eq!(read.deadline_secs, 105);
     }
 
     #[test]

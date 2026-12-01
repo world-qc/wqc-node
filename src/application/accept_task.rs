@@ -133,6 +133,7 @@ pub async fn accept_compute_task(
     mut request: ComputeRequest,
     orchestrator_pubkey: &str,
     budget: Option<Budget>,
+    dispatch_deadline_secs: Option<u32>,
 ) -> Result<(), AcceptTaskError> {
     let limit = compact_qubit_limit(
         &request.output_mode,
@@ -169,6 +170,7 @@ pub async fn accept_compute_task(
         orchestrator_pubkey: orchestrator_pubkey.to_string(),
         budget,
         accepted_at_ms: unix_now_ms(),
+        dispatch_deadline_secs,
     };
 
     if let Some(existing) = state
@@ -259,7 +261,30 @@ mod tests {
             orchestrator_pubkey: "orch-pubkey".to_string(),
             budget: None,
             accepted_at_ms: 0,
+            dispatch_deadline_secs: None,
         }
+    }
+
+    #[test]
+    fn the_dispatch_deadline_wins_over_the_announced_one() {
+        let mut task = sample_task("s");
+        assert_eq!(task.deadline_secs(), None);
+        task.budget = Some(Budget {
+            deadline_secs: 300,
+            expected_secs: 1.0,
+        });
+        assert_eq!(task.deadline_secs(), Some(300));
+        task.dispatch_deadline_secs = Some(60);
+        assert_eq!(task.deadline_secs(), Some(60));
+        task.budget = None;
+        assert_eq!(task.deadline_secs(), Some(60));
+        // A task stored before this field existed reads without it.
+        let mut json = serde_json::to_value(&task).expect("ser");
+        json.as_object_mut()
+            .unwrap()
+            .remove("dispatch_deadline_secs");
+        let old: ComputeTask = serde_json::from_value(json).expect("de");
+        assert_eq!(old.deadline_secs(), None);
     }
 
     #[test]

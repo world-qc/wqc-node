@@ -51,7 +51,7 @@ async fn process_task(state: Arc<AppState>, result_sink: Arc<dyn ResultSink>, ta
     };
     let outcome = match compute_timeout(
         state.config.compute_timeout_secs,
-        task.budget.as_ref(),
+        task.deadline_secs(),
         waited,
     ) {
         Some(timeout) => execute_compute(&state.core_client, &task.request, timeout).await,
