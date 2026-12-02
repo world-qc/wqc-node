@@ -35,6 +35,11 @@ pub const FEATURE_SIGNED_CAPACITY: u32 = 1 << 10;
 /// This node reads `deadline_secs` in a dispatch and reports a sub-task as failed, rather
 /// than compute it, once that deadline has passed in its queue (docs `p2p-protocols.md` §6).
 pub const FEATURE_DISPATCH_DEADLINE: u32 = 1 << 11;
+/// This node's wqc-core samples a noisy `sample_counts` circuit that measures only at the
+/// end with its noise, one shot at a time (wqc-core lists `NOISY_TERMINAL_SAMPLES` in
+/// `GET /gates`). An older core returns noiseless counts for such a circuit, so the
+/// orchestrator sends it only to nodes with this bit (docs `p2p-protocols.md` §3).
+pub const FEATURE_NOISY_TERMINAL_SAMPLES: u32 = 1 << 12;
 
 /// What this node proves as v2 (sv-stark) leaves. The other two need `proves`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -70,6 +75,9 @@ fn apply_gate_feature(features: &mut u32, gate: &str) {
         }
         "NETWORK_GATE_SPLIT" => {
             *features |= FEATURE_NETWORK_GATE_SPLIT;
+        }
+        "NOISY_TERMINAL_SAMPLES" => {
+            *features |= FEATURE_NOISY_TERMINAL_SAMPLES;
         }
         _ => {}
     }
@@ -255,6 +263,22 @@ mod tests {
             features,
             FEATURE_STANDARD_GATES | FEATURE_NETWORK_GATE_SPLIT
         ));
+    }
+
+    // A core that samples noise at the end says so in its gate list; a node
+    // with an older core does not bid on such a task.
+    #[test]
+    fn core_noisy_terminal_capability_sets_its_bit() {
+        let older = features_from_gates(&["CNOT".into(), "NETWORK_GATE_SPLIT".into()]);
+        let newer = features_from_gates(&[
+            "CNOT".into(),
+            "NOISY_TERMINAL_SAMPLES".into(),
+            "NETWORK_GATE_SPLIT".into(),
+        ]);
+        assert_eq!(newer, older | FEATURE_NOISY_TERMINAL_SAMPLES);
+        let required = FEATURE_STANDARD_GATES | FEATURE_NOISY_TERMINAL_SAMPLES;
+        assert!(!supports_required_features(older, required));
+        assert!(supports_required_features(newer, required));
     }
 }
 
