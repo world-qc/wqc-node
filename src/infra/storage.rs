@@ -1,6 +1,6 @@
 use crate::domain::geo::{GeoInfo, GEO_CACHE_TTL_SECS};
 use crate::domain::models::ComputeTask;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
@@ -12,12 +12,13 @@ pub struct PendingResult {
     pub attempts: u32,
 }
 
-#[derive(Debug, Clone)]
-pub struct PendingPcs {
+/// A pending PCS job without its proof: what the retry loop decides on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPcsMeta {
     pub id: i64,
     pub orchestrator_pubkey: String,
     pub sub_task_id: String,
-    pub job_json: Vec<u8>,
+    pub requested: bool,
     pub attempts: u32,
     pub created_at: i64,
 }
@@ -75,10 +76,12 @@ impl Storage {
                 job_json BLOB NOT NULL,
                 attempts INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
+                requested INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(orchestrator_pubkey, sub_task_id)
             )",
             [],
         )?;
+        add_pending_pcs_requested(&conn)?;
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS geo_cache (
@@ -363,12 +366,13 @@ impl Storage {
         conn.execute(
             // created_at is kept on conflict so the unrequested-job TTL measures
             // how long the winner signal has actually been outstanding.
-            "INSERT INTO pending_pcs (orchestrator_pubkey, sub_task_id, job_json, attempts, created_at)
-             VALUES (?1, ?2, ?3, 0, ?4)
+            "INSERT INTO pending_pcs (orchestrator_pubkey, sub_task_id, job_json, attempts, created_at, requested)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5)
              ON CONFLICT(orchestrator_pubkey, sub_task_id) DO UPDATE SET
                job_json = excluded.job_json,
-               attempts = 0",
-            params![orchestrator_pubkey, sub_task_id, job_json, now],
+               attempts = 0,
+               requested = excluded.requested",
+            params![orchestrator_pubkey, sub_task_id, job_json, now, job.requested],
         )?;
         Ok(())
     }
@@ -386,46 +390,41 @@ impl Storage {
         Ok(())
     }
 
+    /// The job JSON (with its proof) of one pending PCS job.
     pub fn get_pending_pcs(
         &self,
         orchestrator_pubkey: &str,
         sub_task_id: &str,
-    ) -> anyhow::Result<Option<PendingPcs>> {
+    ) -> anyhow::Result<Option<Vec<u8>>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, orchestrator_pubkey, sub_task_id, job_json, attempts, created_at
-             FROM pending_pcs
-             WHERE orchestrator_pubkey = ?1 AND sub_task_id = ?2",
-        )?;
-        let mut rows = stmt.query(params![orchestrator_pubkey, sub_task_id])?;
-        match rows.next()? {
-            Some(row) => Ok(Some(PendingPcs {
-                id: row.get(0)?,
-                orchestrator_pubkey: row.get(1)?,
-                sub_task_id: row.get(2)?,
-                job_json: row.get(3)?,
-                attempts: row.get::<_, i64>(4)? as u32,
-                created_at: row.get(5)?,
-            })),
-            None => Ok(None),
-        }
+        let job_json = conn
+            .query_row(
+                "SELECT job_json FROM pending_pcs WHERE orchestrator_pubkey = ?1 AND sub_task_id = ?2",
+                params![orchestrator_pubkey, sub_task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(job_json)
     }
 
-    pub fn list_pending_pcs(&self) -> anyhow::Result<Vec<PendingPcs>> {
+    /// Every pending PCS job, oldest first, without the proofs. A proof can
+    /// be tens of MB; the retry loop reads one only for a job it sends
+    /// (`get_pending_pcs_by_id`).
+    pub fn list_pending_pcs_meta(&self) -> anyhow::Result<Vec<PendingPcsMeta>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, orchestrator_pubkey, sub_task_id, job_json, attempts, created_at
+            "SELECT id, orchestrator_pubkey, sub_task_id, requested, attempts, created_at
              FROM pending_pcs
              ORDER BY created_at ASC",
         )?;
 
         let rows = stmt
             .query_map([], |row| {
-                Ok(PendingPcs {
+                Ok(PendingPcsMeta {
                     id: row.get(0)?,
                     orchestrator_pubkey: row.get(1)?,
                     sub_task_id: row.get(2)?,
-                    job_json: row.get(3)?,
+                    requested: row.get(3)?,
                     attempts: row.get::<_, i64>(4)? as u32,
                     created_at: row.get(5)?,
                 })
@@ -433,6 +432,19 @@ impl Storage {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(rows)
+    }
+
+    /// The job JSON (with its proof) of the pending PCS job `id`.
+    pub fn get_pending_pcs_by_id(&self, id: i64) -> anyhow::Result<Option<Vec<u8>>> {
+        let conn = self.conn.lock().unwrap();
+        let job_json = conn
+            .query_row(
+                "SELECT job_json FROM pending_pcs WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(job_json)
     }
 
     pub fn delete_pending_pcs_by_id(&self, id: i64) -> anyhow::Result<()> {
@@ -501,6 +513,29 @@ impl Storage {
         )?;
         Ok(())
     }
+}
+
+/// Adds `pending_pcs.requested` to a database made before it, filled from
+/// each job's JSON. The JSON holds the proof, so the flag is found by a byte
+/// search, not by parsing it: serde writes `"requested":true` with no space,
+/// and no other key of a job is named so.
+fn add_pending_pcs_requested(conn: &Connection) -> anyhow::Result<()> {
+    let has_column = conn
+        .prepare("SELECT 1 FROM pragma_table_info('pending_pcs') WHERE name = 'requested'")?
+        .exists([])?;
+    if has_column {
+        return Ok(());
+    }
+    conn.execute(
+        "ALTER TABLE pending_pcs ADD COLUMN requested INTEGER NOT NULL DEFAULT 0",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE pending_pcs SET requested = 1
+         WHERE instr(job_json, CAST('\"requested\":true' AS BLOB)) > 0",
+        [],
+    )?;
+    Ok(())
 }
 
 fn unix_now() -> i64 {
@@ -751,5 +786,113 @@ mod tests {
                 ..w
             }]
         );
+    }
+
+    fn pcs_job(
+        sub_task_id: &str,
+        requested: bool,
+        proof_b64: &str,
+    ) -> crate::domain::pcs::PendingPcsJob {
+        serde_json::from_value(serde_json::json!({
+            "sub_task_id": sub_task_id,
+            "proof": {
+                "public_inputs": {
+                    "circuit_id": "c",
+                    "sub_task_id": sub_task_id,
+                    "node_id": "n",
+                    "slice_id": "0",
+                    "output_result_hash": "h"
+                },
+                "stark_proof_b64": proof_b64
+            },
+            "requested": requested
+        }))
+        .expect("job")
+    }
+
+    #[test]
+    fn pending_pcs_meta_carries_the_flag_without_the_proof() {
+        let storage = Storage::new(":memory:").unwrap();
+        storage
+            .upsert_pending_pcs("orch", "a", &pcs_job("a", false, "AAAA"))
+            .unwrap();
+        storage
+            .upsert_pending_pcs("orch", "b", &pcs_job("b", false, "BBBB"))
+            .unwrap();
+        // The orchestrator asks b for its bundle.
+        storage
+            .upsert_pending_pcs("orch", "b", &pcs_job("b", true, "BBBB"))
+            .unwrap();
+
+        let meta = storage.list_pending_pcs_meta().unwrap();
+        let flags: Vec<(&str, bool)> = meta
+            .iter()
+            .map(|m| (m.sub_task_id.as_str(), m.requested))
+            .collect();
+        assert_eq!(flags, vec![("a", false), ("b", true)]);
+
+        let json = storage
+            .get_pending_pcs_by_id(meta[1].id)
+            .unwrap()
+            .expect("b");
+        let job: crate::domain::pcs::PendingPcsJob = serde_json::from_slice(&json).unwrap();
+        assert_eq!(job.proof.stark_proof_b64, "BBBB");
+        assert!(job.requested);
+        assert!(storage
+            .get_pending_pcs_by_id(meta[1].id + 100)
+            .unwrap()
+            .is_none());
+        assert!(storage.get_pending_pcs("orch", "a").unwrap().is_some());
+    }
+
+    #[test]
+    fn an_older_database_gets_the_requested_flag_from_its_jobs() {
+        let path = std::env::temp_dir().join(format!(
+            "wqc-node-pcs-migration-{}-{}.db",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "CREATE TABLE pending_pcs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    orchestrator_pubkey TEXT NOT NULL,
+                    sub_task_id TEXT NOT NULL,
+                    job_json BLOB NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    UNIQUE(orchestrator_pubkey, sub_task_id)
+                )",
+                [],
+            )
+            .unwrap();
+            for (id, requested) in [("asked", true), ("waiting", false)] {
+                let json = serde_json::to_vec(&pcs_job(id, requested, "QUJD")).unwrap();
+                conn.execute(
+                    "INSERT INTO pending_pcs (orchestrator_pubkey, sub_task_id, job_json, attempts, created_at)
+                     VALUES ('orch', ?1, ?2, 0, 1)",
+                    params![id, json],
+                )
+                .unwrap();
+            }
+        }
+
+        let storage = Storage::new(path.to_str().unwrap()).unwrap();
+        let flags: Vec<(String, bool)> = storage
+            .list_pending_pcs_meta()
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.sub_task_id, m.requested))
+            .collect();
+        assert_eq!(
+            flags,
+            vec![("asked".to_string(), true), ("waiting".to_string(), false)]
+        );
+        drop(storage);
+        // Opening it again does not add the column twice.
+        Storage::new(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

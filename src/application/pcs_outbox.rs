@@ -198,11 +198,11 @@ pub fn retain_after_result(state: Arc<AppState>, task: &ComputeTask, proof: &Pro
         open_call: None,
     };
     // The result retry path can re-enter; never drop a won request or cached build.
-    if let Ok(Some(entry)) = state
+    if let Ok(Some(job_json)) = state
         .storage
         .get_pending_pcs(&orchestrator_pubkey, &sub_task_id)
     {
-        if let Ok(existing) = serde_json::from_slice::<PendingPcsJob>(&entry.job_json) {
+        if let Ok(existing) = serde_json::from_slice::<PendingPcsJob>(&job_json) {
             job.requested = existing.requested;
             job.open_call = existing.open_call;
             if existing.leaf_pcs_b64.is_some() {
@@ -254,7 +254,7 @@ pub fn handle_pcs_request(state: Arc<AppState>, orchestrator_pubkey: &str, reque
                 .storage
                 .get_pending_pcs(&orchestrator_pubkey, &sub_task_id)
             {
-                Ok(Some(entry)) => match serde_json::from_slice::<PendingPcsJob>(&entry.job_json) {
+                Ok(Some(job_json)) => match serde_json::from_slice::<PendingPcsJob>(&job_json) {
                     Ok(found) => {
                         job = Some(found);
                         break;
@@ -617,7 +617,7 @@ pub fn spawn_retry_loop(state: Arc<AppState>) {
         loop {
             tokio::time::sleep(interval).await;
 
-            let pending = match state.storage.list_pending_pcs() {
+            let pending = match state.storage.list_pending_pcs_meta() {
                 Ok(entries) => entries,
                 Err(e) => {
                     tracing::error!("[PCS Outbox] Failed to list pending PCS jobs: {}", e);
@@ -633,19 +633,8 @@ pub fn spawn_retry_loop(state: Arc<AppState>) {
 
             let now = unix_now();
             for entry in pending {
-                let job: PendingPcsJob = match serde_json::from_slice(&entry.job_json) {
-                    Ok(j) => j,
-                    Err(e) => {
-                        tracing::error!(
-                            "[PCS Outbox] Corrupt job for sub_task_id={}: {}",
-                            entry.sub_task_id,
-                            e
-                        );
-                        continue;
-                    }
-                };
-
-                match retry_action(job.requested, now - entry.created_at, &ttls) {
+                // Decided without the proof: a job is read only to be sent.
+                match retry_action(entry.requested, now - entry.created_at, &ttls) {
                     RetryAction::Deliver => {}
                     RetryAction::Wait => continue,
                     RetryAction::DropExpired => {
@@ -681,6 +670,30 @@ pub fn spawn_retry_loop(state: Arc<AppState>) {
                         continue;
                     }
                 }
+
+                let job: PendingPcsJob = match state.storage.get_pending_pcs_by_id(entry.id) {
+                    Ok(Some(job_json)) => match serde_json::from_slice(&job_json) {
+                        Ok(j) => j,
+                        Err(e) => {
+                            tracing::error!(
+                                "[PCS Outbox] Corrupt job for sub_task_id={}: {}",
+                                entry.sub_task_id,
+                                e
+                            );
+                            continue;
+                        }
+                    },
+                    // Delivered or pruned since the listing.
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::error!(
+                            "[PCS Outbox] Failed to read sub_task_id={}: {}",
+                            entry.sub_task_id,
+                            e
+                        );
+                        continue;
+                    }
+                };
 
                 match try_build_and_deliver(
                     state.clone(),
