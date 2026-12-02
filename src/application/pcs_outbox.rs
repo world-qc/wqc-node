@@ -8,6 +8,7 @@ use crate::domain::models::{ComputeTask, Proof, PublicInputs};
 use crate::domain::pcs::{OpenCallPcsSource, PcsRequest, PendingPcsJob};
 use crate::domain::result::MAX_LARGE_BODY;
 use crate::infra::cas_client;
+use crate::infra::storage::{PendingPcsMeta, Storage};
 use crate::transport::p2p::pcs_delivery::{
     build_pcs_refusal_wire_body, build_pcs_wire_body, send_pcs_wire,
 };
@@ -594,6 +595,69 @@ async fn report_permanent_refusal(
     Ok(DeliverOutcome::RefusedPermanent)
 }
 
+/// The outbox as the retry sweep sees it: rows without their proofs. A proof
+/// is up to tens of MB, and reading every row's every 30 s kept a node's
+/// memory over its limit, so the sweep has no way to read one.
+trait OutboxRows {
+    fn list_meta(&self) -> anyhow::Result<Vec<PendingPcsMeta>>;
+    fn delete(&self, id: i64) -> anyhow::Result<()>;
+}
+
+impl OutboxRows for Storage {
+    fn list_meta(&self) -> anyhow::Result<Vec<PendingPcsMeta>> {
+        self.list_pending_pcs_meta()
+    }
+
+    fn delete(&self, id: i64) -> anyhow::Result<()> {
+        self.delete_pending_pcs_by_id(id)
+    }
+}
+
+/// Deletes the rows that expired or were never requested, and returns the
+/// ones to deliver now.
+fn sweep_pending(
+    rows: &impl OutboxRows,
+    now: i64,
+    ttls: &OutboxTtls,
+) -> anyhow::Result<Vec<PendingPcsMeta>> {
+    let pending = rows.list_meta()?;
+    if !pending.is_empty() {
+        tracing::debug!("[PCS Outbox] Retrying {} pending PCS job(s)", pending.len());
+    }
+    let mut due = Vec::new();
+    for entry in pending {
+        match retry_action(entry.requested, now - entry.created_at, ttls) {
+            RetryAction::Deliver => due.push(entry),
+            RetryAction::Wait => {}
+            RetryAction::DropExpired => match rows.delete(entry.id) {
+                Err(e) => tracing::error!(
+                    "[PCS Outbox] Failed to drop expired sub_task_id={}: {}",
+                    entry.sub_task_id,
+                    e
+                ),
+                Ok(()) => tracing::warn!(
+                    "[PCS Outbox] Dropped sub_task_id={} after {} attempt(s): older than {}s, the orchestrator no longer waits for it",
+                    entry.sub_task_id,
+                    entry.attempts,
+                    ttls.requested_secs
+                ),
+            },
+            RetryAction::PruneUnrequested => match rows.delete(entry.id) {
+                Err(e) => tracing::error!(
+                    "[PCS Outbox] Failed to prune unrequested sub_task_id={}: {}",
+                    entry.sub_task_id,
+                    e
+                ),
+                Ok(()) => tracing::info!(
+                    "[PCS Outbox] Pruned unrequested sub_task_id={} (not the slice proof winner)",
+                    entry.sub_task_id
+                ),
+            },
+        }
+    }
+    Ok(due)
+}
+
 pub fn spawn_retry_loop(state: Arc<AppState>) {
     let interval_secs =
         positive_secs_env("WQC_PCS_RETRY_INTERVAL_SECS", DEFAULT_RETRY_INTERVAL_SECS);
@@ -617,60 +681,15 @@ pub fn spawn_retry_loop(state: Arc<AppState>) {
         loop {
             tokio::time::sleep(interval).await;
 
-            let pending = match state.storage.list_pending_pcs_meta() {
-                Ok(entries) => entries,
+            let due = match sweep_pending(&state.storage, unix_now(), &ttls) {
+                Ok(due) => due,
                 Err(e) => {
                     tracing::error!("[PCS Outbox] Failed to list pending PCS jobs: {}", e);
                     continue;
                 }
             };
 
-            if pending.is_empty() {
-                continue;
-            }
-
-            tracing::debug!("[PCS Outbox] Retrying {} pending PCS job(s)", pending.len());
-
-            let now = unix_now();
-            for entry in pending {
-                // Decided without the proof: a job is read only to be sent.
-                match retry_action(entry.requested, now - entry.created_at, &ttls) {
-                    RetryAction::Deliver => {}
-                    RetryAction::Wait => continue,
-                    RetryAction::DropExpired => {
-                        if let Err(e) = state.storage.delete_pending_pcs_by_id(entry.id) {
-                            tracing::error!(
-                                "[PCS Outbox] Failed to drop expired sub_task_id={}: {}",
-                                entry.sub_task_id,
-                                e
-                            );
-                        } else {
-                            tracing::warn!(
-                                "[PCS Outbox] Dropped sub_task_id={} after {} attempt(s): older than {}s, the orchestrator no longer waits for it",
-                                entry.sub_task_id,
-                                entry.attempts,
-                                ttls.requested_secs
-                            );
-                        }
-                        continue;
-                    }
-                    RetryAction::PruneUnrequested => {
-                        if let Err(e) = state.storage.delete_pending_pcs_by_id(entry.id) {
-                            tracing::error!(
-                                "[PCS Outbox] Failed to prune unrequested sub_task_id={}: {}",
-                                entry.sub_task_id,
-                                e
-                            );
-                        } else {
-                            tracing::info!(
-                                "[PCS Outbox] Pruned unrequested sub_task_id={} (not the slice proof winner)",
-                                entry.sub_task_id
-                            );
-                        }
-                        continue;
-                    }
-                }
-
+            for entry in due {
                 let job: PendingPcsJob = match state.storage.get_pending_pcs_by_id(entry.id) {
                     Ok(Some(job_json)) => match serde_json::from_slice(&job_json) {
                         Ok(j) => j,
@@ -753,6 +772,52 @@ pub fn spawn_retry_loop(state: Arc<AppState>) {
 mod tests {
     use super::*;
     use crate::infra::cas_client::sha256_hex;
+
+    /// Rows the sweep sees, and what it deleted.
+    struct FakeRows {
+        rows: Vec<PendingPcsMeta>,
+        deleted: Mutex<Vec<i64>>,
+    }
+
+    impl OutboxRows for FakeRows {
+        fn list_meta(&self) -> anyhow::Result<Vec<PendingPcsMeta>> {
+            Ok(self.rows.clone())
+        }
+
+        fn delete(&self, id: i64) -> anyhow::Result<()> {
+            self.deleted.lock().unwrap().push(id);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_sweep_goes_by_the_requested_flag() {
+        let ttls = OutboxTtls {
+            unrequested_secs: 6 * 3600,
+            requested_secs: 3 * 3600,
+        };
+        let now = 100_000;
+        let row = |id, requested, age| PendingPcsMeta {
+            id,
+            orchestrator_pubkey: "orch".into(),
+            sub_task_id: format!("sub-{id}"),
+            requested,
+            attempts: 0,
+            created_at: now - age,
+        };
+        let rows = FakeRows {
+            rows: vec![
+                row(1, true, 60),
+                row(2, true, ttls.requested_secs),
+                row(3, false, 60),
+                row(4, false, ttls.unrequested_secs),
+            ],
+            deleted: Mutex::new(Vec::new()),
+        };
+        let due = sweep_pending(&rows, now, &ttls).expect("sweep");
+        assert_eq!(due.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(*rows.deleted.lock().unwrap(), vec![2, 4]);
+    }
 
     #[test]
     fn an_oversize_bundle_is_refused() {
