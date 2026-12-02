@@ -44,6 +44,26 @@ fn bootstrap_redial_delay(attempt: u32) -> Duration {
         .min(BOOTSTRAP_REDIAL_MAX)
 }
 
+/// The transport of a connection's address, without the address itself.
+fn transport_of(addr: &Multiaddr) -> &'static str {
+    use libp2p::multiaddr::Protocol;
+    if addr.iter().any(|p| matches!(p, Protocol::QuicV1)) {
+        "quic"
+    } else if addr.iter().any(|p| matches!(p, Protocol::Tcp(_))) {
+        "tcp"
+    } else {
+        "other"
+    }
+}
+
+/// Why a connection closed. `None` is a clean close by either side.
+fn close_cause(cause: Option<&libp2p::swarm::ConnectionError>) -> String {
+    match cause {
+        None => "closed".to_string(),
+        Some(e) => e.to_string(),
+    }
+}
+
 fn parse_bootstrap_addrs(peers: &[String]) -> Vec<Multiaddr> {
     peers
         .iter()
@@ -400,8 +420,20 @@ fn handle_swarm_event(
                 ensure_orchestrator_gossip_subscription(swarm, topic, peer_id, orch_gossip_live);
             }
         }
-        SwarmEvent::ConnectionClosed { peer_id, .. } => {
-            tracing::info!("[P2P] Disconnected from peer {}", peer_id);
+        SwarmEvent::ConnectionClosed {
+            peer_id,
+            endpoint,
+            num_established,
+            cause,
+            ..
+        } => {
+            tracing::info!(
+                "[P2P] Disconnected from peer {} ({}, {} left): {}",
+                peer_id,
+                transport_of(endpoint.get_remote_address()),
+                num_established,
+                close_cause(cause.as_ref())
+            );
             crate::infra::metrics::set_connected_peers(swarm.connected_peers().count());
             if peer_id == orchestrator_peer_id {
                 let still_connected = swarm.is_connected(&orchestrator_peer_id);
@@ -439,5 +471,20 @@ mod tests {
         assert_eq!(bootstrap_redial_delay(2), Duration::from_secs(4));
         assert_eq!(bootstrap_redial_delay(10), Duration::from_secs(60));
         assert_eq!(bootstrap_redial_delay(100), Duration::from_secs(60));
+    }
+
+    // A close is logged with its transport and cause, never the address.
+    #[test]
+    fn a_close_names_its_transport_and_cause() {
+        let addr = |s: &str| s.parse::<Multiaddr>().unwrap();
+        assert_eq!(
+            transport_of(&addr("/ip4/10.0.0.1/udp/4001/quic-v1")),
+            "quic"
+        );
+        assert_eq!(transport_of(&addr("/ip4/10.0.0.1/tcp/4001")), "tcp");
+        assert_eq!(transport_of(&addr("/memory/1")), "other");
+        assert_eq!(close_cause(None), "closed");
+        let timeout = libp2p::swarm::ConnectionError::KeepAliveTimeout;
+        assert!(close_cause(Some(&timeout)).contains("keep-alive"));
     }
 }
