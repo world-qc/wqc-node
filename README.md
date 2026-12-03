@@ -16,6 +16,10 @@ client → wqc-orchestrator → wqc-node (this repo) → wqc-core
 
 Task lifecycle (announce → bid → dispatch → compute → result) is normative in [wqc-docs `spec/architecture-current.md` §3](https://github.com/world-qc/wqc-docs/blob/main/spec/architecture-current.md#3-task-lifecycle).
 
+This crate is not released on its own, and its crate version is not maintained.
+It ships inside the [`wqc-miner`](https://github.com/world-qc/wqc-miner) release,
+whose notes name the `wqc-node` commit each build used.
+
 ## Why Run a Node?
 
 - **Democratize Quantum Access**: Contribute consumer hardware to a distributed simulation network.
