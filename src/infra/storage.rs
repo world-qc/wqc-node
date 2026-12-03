@@ -13,6 +13,14 @@ pub struct PendingResult {
     pub attempts: u32,
 }
 
+/// A pending result without its body: what the retry loop lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingResultKey {
+    pub id: i64,
+    pub orchestrator_pubkey: String,
+    pub sub_task_id: String,
+}
+
 /// A pending PCS job without its proof: what the retry loop decides on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingPcsMeta {
@@ -396,16 +404,23 @@ impl Storage {
     }
 
     /// Every pending result, oldest first, without its body. A body can be
-    /// tens of MB; the retry loop reads one at a time
-    /// (`get_pending_result_body`).
-    pub fn list_pending_result_ids(&self) -> anyhow::Result<Vec<i64>> {
+    /// tens of MB; the retry loop reads one at a time (`get_pending_result`).
+    pub fn list_pending_result_keys(&self) -> anyhow::Result<Vec<PendingResultKey>> {
         self.with_conn(|conn| {
-            let mut stmt =
-                conn.prepare("SELECT id FROM pending_results ORDER BY created_at ASC")?;
-            let ids = stmt
-                .query_map([], |row| row.get(0))?
+            let mut stmt = conn.prepare(
+                "SELECT id, orchestrator_pubkey, sub_task_id
+                 FROM pending_results ORDER BY created_at ASC",
+            )?;
+            let keys = stmt
+                .query_map([], |row| {
+                    Ok(PendingResultKey {
+                        id: row.get(0)?,
+                        orchestrator_pubkey: row.get(1)?,
+                        sub_task_id: row.get(2)?,
+                    })
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(ids)
+            Ok(keys)
         })
     }
 
@@ -1162,7 +1177,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    // The retry loop lists ids and reads each body on its own.
+    // The retry loop lists keys and reads each body on its own.
     #[test]
     fn pending_results_are_listed_without_bodies() {
         let storage = Storage::new(":memory:").unwrap();
@@ -1172,15 +1187,20 @@ mod tests {
         storage
             .upsert_pending_result("orch", "b", b"second")
             .unwrap();
-        let ids = storage.list_pending_result_ids().unwrap();
-        assert_eq!(ids.len(), 2);
-        let first = storage.get_pending_result(ids[0]).unwrap().unwrap();
+        let keys = storage.list_pending_result_keys().unwrap();
+        assert_eq!(
+            keys.iter()
+                .map(|k| (k.orchestrator_pubkey.as_str(), k.sub_task_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("orch", "a"), ("orch", "b")]
+        );
+        let first = storage.get_pending_result(keys[0].id).unwrap().unwrap();
         assert_eq!(
             (first.sub_task_id.as_str(), first.wire_body.as_slice()),
             ("a", &b"first"[..])
         );
         storage.delete_pending_result("orch", "a").unwrap();
-        assert!(storage.get_pending_result(ids[0]).unwrap().is_none());
+        assert!(storage.get_pending_result(keys[0].id).unwrap().is_none());
     }
 
     // On a multi-thread runtime a query runs in block_in_place, so a worker

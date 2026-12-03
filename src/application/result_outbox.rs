@@ -1,13 +1,66 @@
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::application::state::AppState;
 use crate::domain::models::{ComputeTask, TaskResultPayload};
 use crate::domain::result::{ResultMessage, MAX_LARGE_BODY};
-use crate::infra::storage::{PendingResult, Storage};
+use crate::infra::storage::{PendingResult, PendingResultKey, Storage};
 use crate::transport::p2p::result_delivery::{build_result_wire_body, send_result_wire};
 
 const DEFAULT_RETRY_INTERVAL_SECS: u64 = 5;
+
+/// Results being sent, by (orchestrator, sub_task). A result is sent as soon
+/// as it is queued, and a large one takes seconds; without this the retry
+/// loop sent it a second time meanwhile.
+static IN_FLIGHT: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+
+/// Holds a result as in flight until dropped.
+struct InFlight((String, String));
+
+impl InFlight {
+    /// `None` when a send of this result is already running.
+    fn claim(orchestrator_pubkey: &str, sub_task_id: &str) -> Option<Self> {
+        let key = (orchestrator_pubkey.to_string(), sub_task_id.to_string());
+        let set = IN_FLIGHT.get_or_init(Default::default);
+        let inserted = set
+            .lock()
+            .expect("result in_flight lock")
+            .insert(key.clone());
+        // Build the guard only on success and after the lock is released:
+        // a guard dropped here would take the lock again and clear the
+        // other sender's claim.
+        if inserted {
+            Some(Self(key))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(set) = IN_FLIGHT.get() {
+            set.lock().expect("result in_flight lock").remove(&self.0);
+        }
+    }
+}
+
+/// Claims a queued result for the retry loop and reads its body. `None` when
+/// it is being sent, or was delivered after it was listed. The first send
+/// claims before queueing and deletes the row before letting go, so a row
+/// read under the claim has not been delivered.
+fn claim_queued(
+    storage: &Storage,
+    key: &PendingResultKey,
+) -> anyhow::Result<Option<(InFlight, PendingResult)>> {
+    let Some(claim) = InFlight::claim(&key.orchestrator_pubkey, &key.sub_task_id) else {
+        return Ok(None);
+    };
+    Ok(storage
+        .get_pending_result(key.id)?
+        .map(|entry| (claim, entry)))
+}
 
 /// The failure to send instead of a body over [`MAX_LARGE_BODY`], which the
 /// proxy would drop on every retry.
@@ -88,8 +141,19 @@ pub async fn deliver_result(
     let sub_task_id = task.request.task_id.clone();
     let orchestrator_pubkey = task.orchestrator_pubkey.clone();
 
+    // Claim before queueing, so the retry loop never sees the row unclaimed
+    // while this send runs.
+    let claim = InFlight::claim(&orchestrator_pubkey, &sub_task_id);
     let (wire_body, succeeded) =
         queue_result(&state.storage, &state.config.peer_id, task, payload)?;
+    let Some(_claim) = claim else {
+        // An earlier result of this sub_task is still being sent. This one
+        // is queued; the retry loop sends it.
+        tracing::info!(
+            "[Result Outbox] sub_task_id={sub_task_id} is already being sent; queued for retry"
+        );
+        return Ok(());
+    };
 
     try_deliver_pending(
         state,
@@ -161,8 +225,8 @@ pub fn spawn_retry_loop(state: Arc<AppState>) {
         loop {
             tokio::time::sleep(interval).await;
 
-            let pending = match state.storage.list_pending_result_ids() {
-                Ok(ids) => ids,
+            let pending = match state.storage.list_pending_result_keys() {
+                Ok(keys) => keys,
                 Err(e) => {
                     tracing::error!("[Result Outbox] Failed to list pending results: {}", e);
                     continue;
@@ -178,13 +242,16 @@ pub fn spawn_retry_loop(state: Arc<AppState>) {
                 pending.len()
             );
 
-            for id in pending {
+            for key in pending {
                 // Read one body at a time: each can be tens of MB.
-                let mut entry = match state.storage.get_pending_result(id) {
-                    Ok(Some(entry)) => entry,
+                let (_claim, mut entry) = match claim_queued(&state.storage, &key) {
+                    Ok(Some(claimed)) => claimed,
                     Ok(None) => continue,
                     Err(e) => {
-                        tracing::error!("[Result Outbox] Failed to load pending result {id}: {e}");
+                        tracing::error!(
+                            "[Result Outbox] Failed to load pending result {}: {e}",
+                            key.id
+                        );
                         continue;
                     }
                 };
@@ -362,6 +429,54 @@ mod tests {
             .unwrap()
             .contains("over the 32 MiB limit"));
         assert!(extract_proof_from_result_wire(&body).unwrap().is_none());
+    }
+
+    fn key(storage: &Storage, sub_task_id: &str) -> PendingResultKey {
+        storage
+            .list_pending_result_keys()
+            .unwrap()
+            .into_iter()
+            .find(|k| k.sub_task_id == sub_task_id)
+            .expect("queued")
+    }
+
+    // The retry loop skips a result while its first send runs, and takes it
+    // once that send gives up. Ids are unique per test: the set is global.
+    #[test]
+    fn the_retry_loop_skips_a_result_being_sent() {
+        let storage = storage();
+        let sending = InFlight::claim("orch", "in-flight-1").expect("first claim");
+        storage
+            .upsert_pending_result("orch", "in-flight-1", b"body")
+            .unwrap();
+        let key = key(&storage, "in-flight-1");
+        assert!(InFlight::claim("orch", "in-flight-1").is_none());
+        assert!(claim_queued(&storage, &key).unwrap().is_none());
+
+        // The first send failed: the row stays and the retry loop takes it.
+        drop(sending);
+        let (claim, entry) = claim_queued(&storage, &key).unwrap().expect("queued");
+        assert_eq!(entry.wire_body, b"body");
+        assert!(InFlight::claim("orch", "in-flight-1").is_none());
+        drop(claim);
+        assert!(InFlight::claim("orch", "in-flight-1").is_some());
+    }
+
+    // A result listed before its first send delivered it is not sent again.
+    #[test]
+    fn the_retry_loop_skips_a_result_delivered_after_listing() {
+        let storage = storage();
+        let sending = InFlight::claim("orch", "in-flight-2").expect("first claim");
+        storage
+            .upsert_pending_result("orch", "in-flight-2", b"body")
+            .unwrap();
+        let key = key(&storage, "in-flight-2");
+        storage
+            .delete_pending_result("orch", "in-flight-2")
+            .unwrap();
+        drop(sending);
+        assert!(claim_queued(&storage, &key).unwrap().is_none());
+        assert!(InFlight::claim("orch", "in-flight-2").is_some());
     }
 
     #[test]
