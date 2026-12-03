@@ -45,7 +45,7 @@ impl Storage {
     pub fn new(url: &str) -> anyhow::Result<Self> {
         let path = url.strip_prefix("sqlite:").unwrap_or(url);
         let conn = Connection::open(path)?;
-        release_pages_incrementally(&conn)?;
+        release_pages_incrementally(&conn);
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS tasks (
@@ -128,6 +128,11 @@ impl Storage {
     /// Runs `f` on the connection. On a multi-thread runtime the wait for the
     /// lock and the query run in `block_in_place`, so a large blob write does
     /// not hold an async worker (and the p2p swarm it may be polling) still.
+    /// Each caller frees only its own worker: if every worker waits on the
+    /// database at once, nothing polls the swarm until one returns.
+    ///
+    /// Do not call it inside `Handle::block_on` on a multi-thread runtime:
+    /// `block_in_place` panics there. Use `spawn_blocking` instead.
     fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
         let run = || f(&self.conn.lock().unwrap());
         match tokio::runtime::Handle::try_current() {
@@ -222,7 +227,7 @@ impl Storage {
                    )",
                 params![older_than_unix],
             )?;
-            release_free_pages(conn)?;
+            release_free_pages(conn);
             Ok(deleted as u64)
         })
     }
@@ -313,6 +318,16 @@ impl Storage {
         })
     }
 
+    /// Recounts the outbox after a write. The write is already committed, so
+    /// a failed count is logged rather than returned: the caller would take
+    /// an error for a write that went through.
+    fn refresh_pending_results(&self, conn: &Connection) {
+        match count_pending_results(conn) {
+            Ok(n) => self.pending_results.store(n, Ordering::Relaxed),
+            Err(e) => tracing::warn!(error = %e, "[Storage] Could not count pending results"),
+        }
+    }
+
     pub fn upsert_pending_result(
         &self,
         orchestrator_pubkey: &str,
@@ -330,8 +345,9 @@ impl Storage {
                    created_at = excluded.created_at",
                 params![orchestrator_pubkey, sub_task_id, wire_body, now],
             )?;
-            self.pending_results
-                .store(count_pending_results(conn)?, Ordering::Relaxed);
+            // A failed result replaces an oversize body with a short one.
+            release_free_pages(conn);
+            self.refresh_pending_results(conn);
             Ok(())
         })
     }
@@ -346,9 +362,8 @@ impl Storage {
                 "DELETE FROM pending_results WHERE orchestrator_pubkey = ?1 AND sub_task_id = ?2",
                 params![orchestrator_pubkey, sub_task_id],
             )?;
-            self.pending_results
-                .store(count_pending_results(conn)?, Ordering::Relaxed);
-            release_free_pages(conn)?;
+            self.refresh_pending_results(conn);
+            release_free_pages(conn);
             Ok(())
         })
     }
@@ -466,7 +481,7 @@ impl Storage {
                 "DELETE FROM pending_pcs WHERE orchestrator_pubkey = ?1 AND sub_task_id = ?2",
                 params![orchestrator_pubkey, sub_task_id],
             )?;
-            release_free_pages(conn)?;
+            release_free_pages(conn);
             Ok(())
         })
     }
@@ -534,7 +549,7 @@ impl Storage {
     pub fn delete_pending_pcs_by_id(&self, id: i64) -> anyhow::Result<()> {
         self.with_conn(|conn| {
             conn.execute("DELETE FROM pending_pcs WHERE id = ?1", params![id])?;
-            release_free_pages(conn)?;
+            release_free_pages(conn);
             Ok(())
         })
     }
@@ -632,7 +647,17 @@ fn add_pending_pcs_requested(conn: &Connection) -> anyhow::Result<()> {
 /// made without. Results and proofs of tens of MB come and go, and without it
 /// the file keeps their pages: a testnet node's file reached 306 MB with
 /// 267 MB free, and its page cache counted against the container's memory.
-fn release_pages_incrementally(conn: &Connection) -> anyhow::Result<()> {
+///
+/// The rebuild needs free disk space about the size of the live data. If it
+/// fails, the node starts anyway with the file as it was: it keeps growing,
+/// but the node still works.
+fn release_pages_incrementally(conn: &Connection) {
+    if let Err(e) = rebuild_for_incremental_vacuum(conn) {
+        tracing::warn!(error = %e, "[Storage] Could not rebuild the database; freed pages stay in the file");
+    }
+}
+
+fn rebuild_for_incremental_vacuum(conn: &Connection) -> anyhow::Result<()> {
     const INCREMENTAL: i64 = 2;
     let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
     if mode == INCREMENTAL {
@@ -644,18 +669,29 @@ fn release_pages_incrementally(conn: &Connection) -> anyhow::Result<()> {
         Ok(pages * size)
     };
     let before = bytes(conn)?;
+    let started = std::time::Instant::now();
     conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
     tracing::info!(
         before,
         after = bytes(conn)?,
+        elapsed_ms = started.elapsed().as_millis() as u64,
         "[Storage] Rebuilt the database to release freed pages"
     );
     Ok(())
 }
 
-/// Returns the free pages to the file system. Called after deleting rows that
-/// may hold large blobs.
-fn release_free_pages(conn: &Connection) -> anyhow::Result<()> {
+/// Returns the free pages to the file system. Called after deleting or
+/// shrinking rows that may hold large blobs. Best effort: the rows are already
+/// gone, so a failure here is logged, not returned. An error would make the
+/// caller skip what follows a successful delete (for a result: the challenge
+/// watch and keeping its PCS proof), and nothing would redo it.
+fn release_free_pages(conn: &Connection) {
+    if let Err(e) = step_incremental_vacuum(conn) {
+        tracing::warn!(error = %e, "[Storage] incremental_vacuum failed");
+    }
+}
+
+fn step_incremental_vacuum(conn: &Connection) -> anyhow::Result<()> {
     // Each step of the pragma releases one page, so step it to the end.
     let mut stmt = conn.prepare_cached("PRAGMA incremental_vacuum")?;
     let mut rows = stmt.query([])?;
@@ -1083,6 +1119,44 @@ mod tests {
         storage.upsert_pending_pcs("orch", "p", &job).unwrap();
         assert!(file_len(&path) > 4 << 20);
         storage.delete_pending_pcs("orch", "p").unwrap();
+        assert!(file_len(&path) < 1 << 20, "{}", file_len(&path));
+        drop(storage);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // Pruning old tasks and replacing an oversize result with a short one
+    // give their pages back too.
+    #[test]
+    fn pruning_or_shrinking_a_large_row_shrinks_the_file() {
+        let path = temp_db("vacuum-prune");
+        let storage = Storage::new(path.to_str().unwrap()).unwrap();
+        storage.save_task(&sample_task("done-1")).unwrap();
+        storage
+            .update_status("orch-pubkey", "done-1", "completed")
+            .unwrap();
+        storage
+            .set_task_created_at("orch-pubkey", "done-1", 1_000)
+            .unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tasks SET payload = ?1 WHERE task_id = 'done-1'",
+                    params!["A".repeat(4 << 20)],
+                )
+            })
+            .unwrap();
+        assert!(file_len(&path) > 4 << 20);
+        assert_eq!(storage.prune_terminal_tasks(2_000).unwrap(), 1);
+        assert!(file_len(&path) < 1 << 20, "{}", file_len(&path));
+
+        storage
+            .upsert_pending_result("orch", "s", &vec![7u8; 4 << 20])
+            .unwrap();
+        assert!(file_len(&path) > 4 << 20);
+        storage
+            .upsert_pending_result("orch", "s", b"failed")
+            .unwrap();
+        assert_eq!(storage.count_pending_results().unwrap(), 1);
         assert!(file_len(&path) < 1 << 20, "{}", file_len(&path));
         drop(storage);
         let _ = std::fs::remove_file(&path);

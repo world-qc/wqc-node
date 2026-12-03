@@ -485,6 +485,7 @@ mod tests {
         assert_eq!(transport_of(&addr("/memory/1")), "other");
         assert_eq!(close_cause(None), "closed");
         let timeout = libp2p::swarm::ConnectionError::KeepAliveTimeout;
-        assert!(close_cause(Some(&timeout)).contains("keep-alive"));
+        // libp2p's own wording, whatever a release makes it.
+        assert_eq!(close_cause(Some(&timeout)), timeout.to_string());
     }
 }
