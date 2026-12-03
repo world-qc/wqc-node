@@ -25,7 +25,7 @@ impl InFlight {
         let set = IN_FLIGHT.get_or_init(Default::default);
         let inserted = set
             .lock()
-            .expect("result in_flight lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key.clone());
         // Build the guard only on success and after the lock is released:
         // a guard dropped here would take the lock again and clear the
@@ -41,7 +41,9 @@ impl InFlight {
 impl Drop for InFlight {
     fn drop(&mut self) {
         if let Some(set) = IN_FLIGHT.get() {
-            set.lock().expect("result in_flight lock").remove(&self.0);
+            set.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.0);
         }
     }
 }
@@ -78,14 +80,45 @@ fn oversize_failure(
     ResultMessage::failure_json_bytes(sub_task_id, node_id, &error).map(Some)
 }
 
-/// Queues the wire body and records the task's status. Returns the body and
-/// whether it reports a success.
+/// A result queued for its first send, held in flight until dropped.
+struct Queued {
+    _claim: InFlight,
+    id: i64,
+    wire_body: Vec<u8>,
+    succeeded: bool,
+}
+
+/// Claims the result, then queues it. `None` when an earlier result of the
+/// same sub_task is still being sent: this one is queued and left to the
+/// retry loop.
+///
+/// The claim comes first so that the retry loop never sees the row
+/// unclaimed while the first send runs; claiming after queueing would let
+/// it send the row again.
+fn claim_and_queue(
+    storage: &Storage,
+    node_id: &str,
+    task: &ComputeTask,
+    payload: &TaskResultPayload,
+) -> anyhow::Result<Option<Queued>> {
+    let claim = InFlight::claim(&task.orchestrator_pubkey, &task.request.task_id);
+    let (id, wire_body, succeeded) = queue_result(storage, node_id, task, payload)?;
+    Ok(claim.map(|claim| Queued {
+        _claim: claim,
+        id,
+        wire_body,
+        succeeded,
+    }))
+}
+
+/// Queues the wire body and records the task's status. Returns the row id,
+/// the body, and whether it reports a success.
 fn queue_result(
     storage: &Storage,
     node_id: &str,
     task: &ComputeTask,
     payload: &TaskResultPayload,
-) -> anyhow::Result<(Vec<u8>, bool)> {
+) -> anyhow::Result<(i64, Vec<u8>, bool)> {
     let sub_task_id = &task.request.task_id;
     let mut wire_body = build_result_wire_body(task, payload, node_id)?;
     let mut succeeded = payload.status == "success";
@@ -93,14 +126,14 @@ fn queue_result(
         wire_body = failure;
         succeeded = false;
     }
-    storage.upsert_pending_result(&task.orchestrator_pubkey, sub_task_id, &wire_body)?;
+    let id = storage.upsert_pending_result(&task.orchestrator_pubkey, sub_task_id, &wire_body)?;
     set_status(
         storage,
         &task.orchestrator_pubkey,
         sub_task_id,
         if succeeded { "completed" } else { "failed" },
     );
-    Ok((wire_body, succeeded))
+    Ok((id, wire_body, succeeded))
 }
 
 /// Turns an oversize body that a version without the check queued into a
@@ -113,7 +146,8 @@ fn replace_oversize(
     let Some(failure) = oversize_failure(&entry.wire_body, &entry.sub_task_id, node_id)? else {
         return Ok(());
     };
-    storage.upsert_pending_result(&entry.orchestrator_pubkey, &entry.sub_task_id, &failure)?;
+    entry.id =
+        storage.upsert_pending_result(&entry.orchestrator_pubkey, &entry.sub_task_id, &failure)?;
     set_status(
         storage,
         &entry.orchestrator_pubkey,
@@ -138,47 +172,32 @@ pub async fn deliver_result(
     task: &ComputeTask,
     payload: &TaskResultPayload,
 ) -> anyhow::Result<()> {
-    let sub_task_id = task.request.task_id.clone();
-    let orchestrator_pubkey = task.orchestrator_pubkey.clone();
-
-    // Claim before queueing, so the retry loop never sees the row unclaimed
-    // while this send runs.
-    let claim = InFlight::claim(&orchestrator_pubkey, &sub_task_id);
-    let (wire_body, succeeded) =
-        queue_result(&state.storage, &state.config.peer_id, task, payload)?;
-    let Some(_claim) = claim else {
-        // An earlier result of this sub_task is still being sent. This one
-        // is queued; the retry loop sends it.
+    let sub_task_id = &task.request.task_id;
+    let Some(queued) = claim_and_queue(&state.storage, &state.config.peer_id, task, payload)?
+    else {
         tracing::info!(
             "[Result Outbox] sub_task_id={sub_task_id} is already being sent; queued for retry"
         );
         return Ok(());
     };
-
-    try_deliver_pending(
-        state,
-        &orchestrator_pubkey,
-        &sub_task_id,
-        &wire_body,
-        succeeded.then_some(payload),
-        task,
-    )
-    .await
+    let payload = queued.succeeded.then_some(payload);
+    try_deliver_pending(state, &queued, payload, task).await
 }
 
 async fn try_deliver_pending(
     state: Arc<AppState>,
-    orchestrator_pubkey: &str,
-    sub_task_id: &str,
-    wire_body: &[u8],
+    queued: &Queued,
     payload: Option<&TaskResultPayload>,
     task: &ComputeTask,
 ) -> anyhow::Result<()> {
+    let orchestrator_pubkey = &task.orchestrator_pubkey;
+    let sub_task_id = &task.request.task_id;
+    let wire_body = &queued.wire_body;
     match send_result_wire(state.clone(), wire_body).await {
         Ok(()) => {
-            state
-                .storage
-                .delete_pending_result(orchestrator_pubkey, sub_task_id)?;
+            // By id: a body queued for this sub_task while this one was sent
+            // stays for the retry loop.
+            state.storage.delete_pending_result(queued.id)?;
             crate::application::challenger::watch_after_delivery(
                 &state,
                 orchestrator_pubkey,
@@ -268,10 +287,7 @@ pub fn spawn_retry_loop(state: Arc<AppState>) {
                             &entry.sub_task_id,
                             &entry.wire_body,
                         );
-                        if let Err(e) = state
-                            .storage
-                            .delete_pending_result(&entry.orchestrator_pubkey, &entry.sub_task_id)
-                        {
+                        if let Err(e) = state.storage.delete_pending_result(entry.id) {
                             tracing::error!(
                                 "[Result Outbox] Failed to delete delivered sub_task_id={}: {}",
                                 entry.sub_task_id,
@@ -345,9 +361,13 @@ mod tests {
     use crate::domain::models::{ComplexResult, Proof};
 
     fn task() -> ComputeTask {
+        task_for("s")
+    }
+
+    fn task_for(sub_task_id: &str) -> ComputeTask {
         ComputeTask {
             request: serde_json::from_value(serde_json::json!({
-                "task_id": "s", "circuit_id": "c", "qubit_count": 2, "original_qubit_count": 2,
+                "task_id": sub_task_id, "circuit_id": "c", "qubit_count": 2, "original_qubit_count": 2,
                 "slice_id": "0", "slice_assignments": [], "circuit": [],
             }))
             .expect("request"),
@@ -408,11 +428,11 @@ mod tests {
     #[test]
     fn an_oversize_result_is_queued_as_a_failure() {
         let storage = storage();
-        let (body, succeeded) = queue_result(&storage, "n", &task(), &success(16)).expect("ok");
+        let (_, body, succeeded) = queue_result(&storage, "n", &task(), &success(16)).expect("ok");
         assert!(succeeded && extract_proof_from_result_wire(&body).unwrap().is_some());
         assert_eq!(counts(&storage), (0, 1, 0));
 
-        let (body, succeeded) =
+        let (_, body, succeeded) =
             queue_result(&storage, "n", &task(), &success(MAX_LARGE_BODY)).expect("ok");
         assert!(!succeeded);
         assert_eq!(counts(&storage), (0, 0, 1));
@@ -471,12 +491,48 @@ mod tests {
             .upsert_pending_result("orch", "in-flight-2", b"body")
             .unwrap();
         let key = key(&storage, "in-flight-2");
-        storage
-            .delete_pending_result("orch", "in-flight-2")
-            .unwrap();
+        storage.delete_pending_result(key.id).unwrap();
         drop(sending);
         assert!(claim_queued(&storage, &key).unwrap().is_none());
         assert!(InFlight::claim("orch", "in-flight-2").is_some());
+    }
+
+    // The first send holds the claim from before the row is queued until it
+    // is done, so the retry loop cannot take the row meanwhile.
+    #[test]
+    fn the_first_send_holds_the_result_until_it_is_done() {
+        let storage = storage();
+        let task = task_for("in-flight-3");
+        let queued = claim_and_queue(&storage, "n", &task, &success(16))
+            .unwrap()
+            .expect("claimed");
+        let key = key(&storage, "in-flight-3");
+        assert_eq!(key.id, queued.id);
+        assert!(claim_queued(&storage, &key).unwrap().is_none());
+        drop(queued);
+        assert!(claim_queued(&storage, &key).unwrap().is_some());
+    }
+
+    // A result of a sub_task already being sent is queued and left to the
+    // retry loop; the earlier send's delete does not remove it.
+    #[test]
+    fn a_result_queued_during_a_send_is_left_to_the_retry_loop() {
+        let storage = storage();
+        let task = task_for("in-flight-4");
+        let first = claim_and_queue(&storage, "n", &task, &success(16))
+            .unwrap()
+            .expect("claimed");
+        assert!(claim_and_queue(&storage, "n", &task, &success(32))
+            .unwrap()
+            .is_none());
+        let key = key(&storage, "in-flight-4");
+        assert_ne!(key.id, first.id);
+
+        // The first send delivered its body and deletes it by id.
+        storage.delete_pending_result(first.id).unwrap();
+        drop(first);
+        let (_claim, entry) = claim_queued(&storage, &key).unwrap().expect("left");
+        assert_eq!(entry.id, key.id);
     }
 
     #[test]

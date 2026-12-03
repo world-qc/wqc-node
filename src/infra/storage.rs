@@ -336,40 +336,35 @@ impl Storage {
         }
     }
 
+    /// Queues a result body, replacing any queued for the same sub_task, and
+    /// returns the row id. Each call gets a new id, so a sender that deletes
+    /// by the id it sent never removes a body queued after it.
     pub fn upsert_pending_result(
         &self,
         orchestrator_pubkey: &str,
         sub_task_id: &str,
         wire_body: &[u8],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<i64> {
         self.with_conn(|conn| {
             let now = unix_now();
             conn.execute(
-                "INSERT INTO pending_results (orchestrator_pubkey, sub_task_id, wire_body, attempts, created_at)
-                 VALUES (?1, ?2, ?3, 0, ?4)
-                 ON CONFLICT(orchestrator_pubkey, sub_task_id) DO UPDATE SET
-                   wire_body = excluded.wire_body,
-                   attempts = 0,
-                   created_at = excluded.created_at",
+                "INSERT OR REPLACE INTO pending_results
+                   (orchestrator_pubkey, sub_task_id, wire_body, attempts, created_at)
+                 VALUES (?1, ?2, ?3, 0, ?4)",
                 params![orchestrator_pubkey, sub_task_id, wire_body, now],
             )?;
+            let id = conn.last_insert_rowid();
             // A failed result replaces an oversize body with a short one.
             release_free_pages(conn);
             self.refresh_pending_results(conn);
-            Ok(())
+            Ok(id)
         })
     }
 
-    pub fn delete_pending_result(
-        &self,
-        orchestrator_pubkey: &str,
-        sub_task_id: &str,
-    ) -> anyhow::Result<()> {
+    /// Deletes the queued row `id`: the one a sender delivered.
+    pub fn delete_pending_result(&self, id: i64) -> anyhow::Result<()> {
         self.with_conn(|conn| {
-            conn.execute(
-                "DELETE FROM pending_results WHERE orchestrator_pubkey = ?1 AND sub_task_id = ?2",
-                params![orchestrator_pubkey, sub_task_id],
-            )?;
+            conn.execute("DELETE FROM pending_results WHERE id = ?1", params![id])?;
             self.refresh_pending_results(conn);
             release_free_pages(conn);
             Ok(())
@@ -809,7 +804,7 @@ mod tests {
         let storage = Storage::new(":memory:").unwrap();
         let body = br#"{"sub_task_id":"sub-1"}"#.to_vec();
 
-        storage
+        let id = storage
             .upsert_pending_result("orch-pubkey", "sub-1", &body)
             .unwrap();
         assert_eq!(storage.count_pending_results().unwrap(), 1);
@@ -819,26 +814,32 @@ mod tests {
         assert_eq!(pending[0].sub_task_id, "sub-1");
         assert_eq!(pending[0].wire_body, body);
 
-        storage
-            .delete_pending_result("orch-pubkey", "sub-1")
-            .unwrap();
+        storage.delete_pending_result(id).unwrap();
         assert_eq!(storage.count_pending_results().unwrap(), 0);
     }
 
+    // A replaced body gets a new id, so deleting the one that was sent
+    // keeps the newer body.
     #[test]
     fn upsert_pending_result_replaces_wire_body() {
         let storage = Storage::new(":memory:").unwrap();
-        storage
+        let v1 = storage
             .upsert_pending_result("orch-pubkey", "sub-1", b"v1")
             .unwrap();
-        storage
+        let v2 = storage
             .upsert_pending_result("orch-pubkey", "sub-1", b"v2")
             .unwrap();
+        assert_ne!(v1, v2);
 
         let pending = storage.list_pending_results().unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].wire_body, b"v2");
         assert_eq!(pending[0].attempts, 0);
+
+        storage.delete_pending_result(v1).unwrap();
+        assert_eq!(storage.list_pending_results().unwrap()[0].wire_body, b"v2");
+        storage.delete_pending_result(v2).unwrap();
+        assert_eq!(storage.count_pending_results().unwrap(), 0);
     }
 
     #[test]
@@ -1121,12 +1122,12 @@ mod tests {
     fn deleting_a_large_row_shrinks_the_file() {
         let path = temp_db("vacuum-delete");
         let storage = Storage::new(path.to_str().unwrap()).unwrap();
-        storage
+        let id = storage
             .upsert_pending_result("orch", "s", &vec![7u8; 4 << 20])
             .unwrap();
         assert_eq!(storage.count_pending_results().unwrap(), 1);
         assert!(file_len(&path) > 4 << 20);
-        storage.delete_pending_result("orch", "s").unwrap();
+        storage.delete_pending_result(id).unwrap();
         assert_eq!(storage.count_pending_results().unwrap(), 0);
         assert!(file_len(&path) < 1 << 20, "{}", file_len(&path));
 
@@ -1199,7 +1200,7 @@ mod tests {
             (first.sub_task_id.as_str(), first.wire_body.as_slice()),
             ("a", &b"first"[..])
         );
-        storage.delete_pending_result("orch", "a").unwrap();
+        storage.delete_pending_result(keys[0].id).unwrap();
         assert!(storage.get_pending_result(keys[0].id).unwrap().is_none());
     }
 
