@@ -161,8 +161,8 @@ pub fn spawn_retry_loop(state: Arc<AppState>) {
         loop {
             tokio::time::sleep(interval).await;
 
-            let pending = match state.storage.list_pending_results() {
-                Ok(entries) => entries,
+            let pending = match state.storage.list_pending_result_ids() {
+                Ok(ids) => ids,
                 Err(e) => {
                     tracing::error!("[Result Outbox] Failed to list pending results: {}", e);
                     continue;
@@ -178,7 +178,16 @@ pub fn spawn_retry_loop(state: Arc<AppState>) {
                 pending.len()
             );
 
-            for mut entry in pending {
+            for id in pending {
+                // Read one body at a time: each can be tens of MB.
+                let mut entry = match state.storage.get_pending_result(id) {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::error!("[Result Outbox] Failed to load pending result {id}: {e}");
+                        continue;
+                    }
+                };
                 if let Err(e) = replace_oversize(&state.storage, &state.config.peer_id, &mut entry)
                 {
                     tracing::error!("[Result Outbox] {e}");

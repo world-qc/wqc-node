@@ -1,6 +1,7 @@
 use crate::domain::geo::{GeoInfo, GEO_CACHE_TTL_SECS};
 use crate::domain::models::ComputeTask;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
@@ -35,12 +36,16 @@ pub struct SettleWatch {
 
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
+    /// Rows in `pending_results`, kept here so the bid and metrics paths read
+    /// it without the connection lock.
+    pending_results: Arc<AtomicUsize>,
 }
 
 impl Storage {
     pub fn new(url: &str) -> anyhow::Result<Self> {
         let path = url.strip_prefix("sqlite:").unwrap_or(url);
         let conn = Connection::open(path)?;
+        release_pages_incrementally(&conn);
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS tasks (
@@ -113,21 +118,42 @@ impl Storage {
             [],
         )?;
 
+        let pending_results = count_pending_results(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            pending_results: Arc::new(AtomicUsize::new(pending_results)),
         })
     }
 
-    pub fn save_task(&self, task: &ComputeTask) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let payload = serde_json::to_string(task)?;
-        let now = unix_now();
+    /// Runs `f` on the connection. On a multi-thread runtime the wait for the
+    /// lock and the query run in `block_in_place`, so a large blob write does
+    /// not hold an async worker (and the p2p swarm it may be polling) still.
+    /// Each caller frees only its own worker: if every worker waits on the
+    /// database at once, nothing polls the swarm until one returns.
+    ///
+    /// Do not call it inside `Handle::block_on` on a multi-thread runtime:
+    /// `block_in_place` panics there. Use `spawn_blocking` instead.
+    fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
+        let run = || f(&self.conn.lock().unwrap());
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(run)
+            }
+            _ => run(),
+        }
+    }
 
-        conn.execute(
-            "INSERT INTO tasks (orchestrator_pubkey, task_id, payload, status, created_at) VALUES (?1, ?2, ?3, 'pending', ?4)",
-            params![task.orchestrator_pubkey, task.request.task_id, payload, now],
-        )?;
-        Ok(())
+    pub fn save_task(&self, task: &ComputeTask) -> anyhow::Result<()> {
+        self.with_conn(|conn| {
+            let payload = serde_json::to_string(task)?;
+            let now = unix_now();
+
+            conn.execute(
+                "INSERT INTO tasks (orchestrator_pubkey, task_id, payload, status, created_at) VALUES (?1, ?2, ?3, 'pending', ?4)",
+                params![task.orchestrator_pubkey, task.request.task_id, payload, now],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn load_task(
@@ -135,16 +161,18 @@ impl Storage {
         orchestrator_pubkey: &str,
         task_id: &str,
     ) -> anyhow::Result<Option<ComputeTask>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT payload FROM tasks WHERE orchestrator_pubkey = ?1 AND task_id = ?2")?;
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT payload FROM tasks WHERE orchestrator_pubkey = ?1 AND task_id = ?2",
+            )?;
 
-        let mut rows = stmt.query(params![orchestrator_pubkey, task_id])?;
-        if let Some(row) = rows.next()? {
-            let payload: String = row.get(0)?;
-            return Ok(Some(serde_json::from_str(&payload)?));
-        }
-        Ok(None)
+            let mut rows = stmt.query(params![orchestrator_pubkey, task_id])?;
+            if let Some(row) = rows.next()? {
+                let payload: String = row.get(0)?;
+                return Ok(Some(serde_json::from_str(&payload)?));
+            }
+            Ok(None)
+        })
     }
 
     pub fn update_status(
@@ -153,133 +181,151 @@ impl Storage {
         task_id: &str,
         status: &str,
     ) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE tasks SET status = ?1 WHERE orchestrator_pubkey = ?2 AND task_id = ?3",
-            params![status, orchestrator_pubkey, task_id],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tasks SET status = ?1 WHERE orchestrator_pubkey = ?2 AND task_id = ?3",
+                params![status, orchestrator_pubkey, task_id],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get_pending_tasks(&self) -> anyhow::Result<Vec<ComputeTask>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT payload FROM tasks WHERE status = 'pending' ORDER BY created_at ASC",
-        )?;
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT payload FROM tasks WHERE status = 'pending' ORDER BY created_at ASC",
+            )?;
 
-        let tasks = stmt
-            .query_map([], |row| {
-                let payload: String = row.get(0)?;
-                Ok(payload)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+            let tasks = stmt
+                .query_map([], |row| {
+                    let payload: String = row.get(0)?;
+                    Ok(payload)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
 
-        let mut out = Vec::with_capacity(tasks.len());
-        for p in tasks {
-            out.push(serde_json::from_str(&p)?);
-        }
-        Ok(out)
+            let mut out = Vec::with_capacity(tasks.len());
+            for p in tasks {
+                out.push(serde_json::from_str(&p)?);
+            }
+            Ok(out)
+        })
     }
 
     /// Deletes terminal (`completed` / `failed`) tasks older than `older_than_unix`.
     /// Skips rows that still have a matching `pending_results` outbox entry.
     /// Returns the number of deleted rows.
     pub fn prune_terminal_tasks(&self, older_than_unix: i64) -> anyhow::Result<u64> {
-        let conn = self.conn.lock().unwrap();
-        let deleted = conn.execute(
-            "DELETE FROM tasks
-             WHERE status IN ('completed', 'failed')
-               AND created_at < ?1
-               AND NOT EXISTS (
-                 SELECT 1 FROM pending_results pr
-                 WHERE pr.orchestrator_pubkey = tasks.orchestrator_pubkey
-                   AND pr.sub_task_id = tasks.task_id
-               )",
-            params![older_than_unix],
-        )?;
-        Ok(deleted as u64)
+        self.with_conn(|conn| {
+            let deleted = conn.execute(
+                "DELETE FROM tasks
+                 WHERE status IN ('completed', 'failed')
+                   AND created_at < ?1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM pending_results pr
+                     WHERE pr.orchestrator_pubkey = tasks.orchestrator_pubkey
+                       AND pr.sub_task_id = tasks.task_id
+                   )",
+                params![older_than_unix],
+            )?;
+            release_free_pages(conn);
+            Ok(deleted as u64)
+        })
     }
 
     /// Counts rows in `tasks` by status bucket: (pending, completed, failed).
     pub fn count_tasks_by_status(&self) -> anyhow::Result<(u64, u64, u64)> {
-        let conn = self.conn.lock().unwrap();
-        let mut pending = 0u64;
-        let mut completed = 0u64;
-        let mut failed = 0u64;
-        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM tasks GROUP BY status")?;
-        let rows = stmt.query_map([], |row| {
-            let status: String = row.get(0)?;
-            let count: i64 = row.get(1)?;
-            Ok((status, count as u64))
-        })?;
-        for row in rows {
-            let (status, count) = row?;
-            match status.as_str() {
-                "pending" => pending = count,
-                "completed" => completed = count,
-                "failed" => failed = count,
-                _ => {}
+        self.with_conn(|conn| {
+            let mut pending = 0u64;
+            let mut completed = 0u64;
+            let mut failed = 0u64;
+            let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM tasks GROUP BY status")?;
+            let rows = stmt.query_map([], |row| {
+                let status: String = row.get(0)?;
+                let count: i64 = row.get(1)?;
+                Ok((status, count as u64))
+            })?;
+            for row in rows {
+                let (status, count) = row?;
+                match status.as_str() {
+                    "pending" => pending = count,
+                    "completed" => completed = count,
+                    "failed" => failed = count,
+                    _ => {}
+                }
             }
-        }
-        Ok((pending, completed, failed))
+            Ok((pending, completed, failed))
+        })
     }
 
     pub fn add_settle_watch(&self, w: &SettleWatch) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR IGNORE INTO settle_watch (parent_task_id, sub_task_id, node_id, sv_digest, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                w.parent_task_id,
-                w.sub_task_id,
-                w.node_id,
-                serde_json::to_string(&w.sv_digest)?,
-                w.created_at
-            ],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO settle_watch (parent_task_id, sub_task_id, node_id, sv_digest, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    w.parent_task_id,
+                    w.sub_task_id,
+                    w.node_id,
+                    serde_json::to_string(&w.sv_digest)?,
+                    w.created_at
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn list_settle_watch(&self) -> anyhow::Result<Vec<SettleWatch>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT parent_task_id, sub_task_id, node_id, sv_digest, created_at
-             FROM settle_watch ORDER BY created_at ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows.into_iter()
-            .map(
-                |(parent_task_id, sub_task_id, node_id, digest, created_at)| {
-                    Ok(SettleWatch {
-                        parent_task_id,
-                        sub_task_id,
-                        node_id,
-                        sv_digest: serde_json::from_str(&digest)?,
-                        created_at,
-                    })
-                },
-            )
-            .collect()
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT parent_task_id, sub_task_id, node_id, sv_digest, created_at
+                 FROM settle_watch ORDER BY created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter()
+                .map(
+                    |(parent_task_id, sub_task_id, node_id, digest, created_at)| {
+                        Ok(SettleWatch {
+                            parent_task_id,
+                            sub_task_id,
+                            node_id,
+                            sv_digest: serde_json::from_str(&digest)?,
+                            created_at,
+                        })
+                    },
+                )
+                .collect()
+        })
     }
 
     /// Stops watching a task (checked, challenged, or past its window).
     pub fn drop_settle_watch(&self, parent_task_id: &str) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM settle_watch WHERE parent_task_id = ?1",
-            params![parent_task_id],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM settle_watch WHERE parent_task_id = ?1",
+                params![parent_task_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Recounts the outbox after a write. The write is already committed, so
+    /// a failed count is logged rather than returned: the caller would take
+    /// an error for a write that went through.
+    fn refresh_pending_results(&self, conn: &Connection) {
+        match count_pending_results(conn) {
+            Ok(n) => self.pending_results.store(n, Ordering::Relaxed),
+            Err(e) => tracing::warn!(error = %e, "[Storage] Could not count pending results"),
+        }
     }
 
     pub fn upsert_pending_result(
@@ -288,18 +334,22 @@ impl Storage {
         sub_task_id: &str,
         wire_body: &[u8],
     ) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let now = unix_now();
-        conn.execute(
-            "INSERT INTO pending_results (orchestrator_pubkey, sub_task_id, wire_body, attempts, created_at)
-             VALUES (?1, ?2, ?3, 0, ?4)
-             ON CONFLICT(orchestrator_pubkey, sub_task_id) DO UPDATE SET
-               wire_body = excluded.wire_body,
-               attempts = 0,
-               created_at = excluded.created_at",
-            params![orchestrator_pubkey, sub_task_id, wire_body, now],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            let now = unix_now();
+            conn.execute(
+                "INSERT INTO pending_results (orchestrator_pubkey, sub_task_id, wire_body, attempts, created_at)
+                 VALUES (?1, ?2, ?3, 0, ?4)
+                 ON CONFLICT(orchestrator_pubkey, sub_task_id) DO UPDATE SET
+                   wire_body = excluded.wire_body,
+                   attempts = 0,
+                   created_at = excluded.created_at",
+                params![orchestrator_pubkey, sub_task_id, wire_body, now],
+            )?;
+            // A failed result replaces an oversize body with a short one.
+            release_free_pages(conn);
+            self.refresh_pending_results(conn);
+            Ok(())
+        })
     }
 
     pub fn delete_pending_result(
@@ -307,51 +357,94 @@ impl Storage {
         orchestrator_pubkey: &str,
         sub_task_id: &str,
     ) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM pending_results WHERE orchestrator_pubkey = ?1 AND sub_task_id = ?2",
-            params![orchestrator_pubkey, sub_task_id],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM pending_results WHERE orchestrator_pubkey = ?1 AND sub_task_id = ?2",
+                params![orchestrator_pubkey, sub_task_id],
+            )?;
+            self.refresh_pending_results(conn);
+            release_free_pages(conn);
+            Ok(())
+        })
     }
 
+    /// Every pending result with its body. Tests only: the retry loop reads
+    /// bodies one at a time.
+    #[cfg(test)]
     pub fn list_pending_results(&self) -> anyhow::Result<Vec<PendingResult>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, orchestrator_pubkey, sub_task_id, wire_body, attempts
-             FROM pending_results
-             ORDER BY created_at ASC",
-        )?;
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, orchestrator_pubkey, sub_task_id, wire_body, attempts
+                 FROM pending_results
+                 ORDER BY created_at ASC",
+            )?;
 
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(PendingResult {
-                    id: row.get(0)?,
-                    orchestrator_pubkey: row.get(1)?,
-                    sub_task_id: row.get(2)?,
-                    wire_body: row.get(3)?,
-                    attempts: row.get::<_, i64>(4)? as u32,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(PendingResult {
+                        id: row.get(0)?,
+                        orchestrator_pubkey: row.get(1)?,
+                        sub_task_id: row.get(2)?,
+                        wire_body: row.get(3)?,
+                        attempts: row.get::<_, i64>(4)? as u32,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(rows)
+            Ok(rows)
+        })
     }
 
+    /// Every pending result, oldest first, without its body. A body can be
+    /// tens of MB; the retry loop reads one at a time
+    /// (`get_pending_result_body`).
+    pub fn list_pending_result_ids(&self) -> anyhow::Result<Vec<i64>> {
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT id FROM pending_results ORDER BY created_at ASC")?;
+            let ids = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ids)
+        })
+    }
+
+    /// The pending result `id` with its body, if it is still queued.
+    pub fn get_pending_result(&self, id: i64) -> anyhow::Result<Option<PendingResult>> {
+        self.with_conn(|conn| {
+            let entry = conn
+                .query_row(
+                    "SELECT id, orchestrator_pubkey, sub_task_id, wire_body, attempts
+                     FROM pending_results WHERE id = ?1",
+                    params![id],
+                    |row| {
+                        Ok(PendingResult {
+                            id: row.get(0)?,
+                            orchestrator_pubkey: row.get(1)?,
+                            sub_task_id: row.get(2)?,
+                            wire_body: row.get(3)?,
+                            attempts: row.get::<_, i64>(4)? as u32,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(entry)
+        })
+    }
+
+    /// Rows in `pending_results`, without taking the connection lock.
     pub fn count_pending_results(&self) -> anyhow::Result<usize> {
-        let conn = self.conn.lock().unwrap();
-        let count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM pending_results", [], |row| row.get(0))?;
-        Ok(count as usize)
+        Ok(self.pending_results.load(Ordering::Relaxed))
     }
 
     pub fn increment_pending_result_attempts(&self, id: i64) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE pending_results SET attempts = attempts + 1 WHERE id = ?1",
-            params![id],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE pending_results SET attempts = attempts + 1 WHERE id = ?1",
+                params![id],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn upsert_pending_pcs(
@@ -360,21 +453,22 @@ impl Storage {
         sub_task_id: &str,
         job: &crate::domain::pcs::PendingPcsJob,
     ) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let now = unix_now();
-        let job_json = serde_json::to_vec(job)?;
-        conn.execute(
-            // created_at is kept on conflict so the unrequested-job TTL measures
-            // how long the winner signal has actually been outstanding.
-            "INSERT INTO pending_pcs (orchestrator_pubkey, sub_task_id, job_json, attempts, created_at, requested)
-             VALUES (?1, ?2, ?3, 0, ?4, ?5)
-             ON CONFLICT(orchestrator_pubkey, sub_task_id) DO UPDATE SET
-               job_json = excluded.job_json,
-               attempts = 0,
-               requested = excluded.requested",
-            params![orchestrator_pubkey, sub_task_id, job_json, now, job.requested],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            let now = unix_now();
+            let job_json = serde_json::to_vec(job)?;
+            conn.execute(
+                // created_at is kept on conflict so the unrequested-job TTL measures
+                // how long the winner signal has actually been outstanding.
+                "INSERT INTO pending_pcs (orchestrator_pubkey, sub_task_id, job_json, attempts, created_at, requested)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?5)
+                 ON CONFLICT(orchestrator_pubkey, sub_task_id) DO UPDATE SET
+                   job_json = excluded.job_json,
+                   attempts = 0,
+                   requested = excluded.requested",
+                params![orchestrator_pubkey, sub_task_id, job_json, now, job.requested],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn delete_pending_pcs(
@@ -382,12 +476,14 @@ impl Storage {
         orchestrator_pubkey: &str,
         sub_task_id: &str,
     ) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM pending_pcs WHERE orchestrator_pubkey = ?1 AND sub_task_id = ?2",
-            params![orchestrator_pubkey, sub_task_id],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM pending_pcs WHERE orchestrator_pubkey = ?1 AND sub_task_id = ?2",
+                params![orchestrator_pubkey, sub_task_id],
+            )?;
+            release_free_pages(conn);
+            Ok(())
+        })
     }
 
     /// The job JSON (with its proof) of one pending PCS job.
@@ -396,107 +492,115 @@ impl Storage {
         orchestrator_pubkey: &str,
         sub_task_id: &str,
     ) -> anyhow::Result<Option<Vec<u8>>> {
-        let conn = self.conn.lock().unwrap();
-        let job_json = conn
-            .query_row(
-                "SELECT job_json FROM pending_pcs WHERE orchestrator_pubkey = ?1 AND sub_task_id = ?2",
-                params![orchestrator_pubkey, sub_task_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(job_json)
+        self.with_conn(|conn| {
+            let job_json = conn
+                .query_row(
+                    "SELECT job_json FROM pending_pcs WHERE orchestrator_pubkey = ?1 AND sub_task_id = ?2",
+                    params![orchestrator_pubkey, sub_task_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(job_json)
+        })
     }
 
     /// Every pending PCS job, oldest first, without the proofs. A proof can
     /// be tens of MB; the retry loop reads one only for a job it sends
     /// (`get_pending_pcs_by_id`).
     pub fn list_pending_pcs_meta(&self) -> anyhow::Result<Vec<PendingPcsMeta>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, orchestrator_pubkey, sub_task_id, requested, attempts, created_at
-             FROM pending_pcs
-             ORDER BY created_at ASC",
-        )?;
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, orchestrator_pubkey, sub_task_id, requested, attempts, created_at
+                 FROM pending_pcs
+                 ORDER BY created_at ASC",
+            )?;
 
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(PendingPcsMeta {
-                    id: row.get(0)?,
-                    orchestrator_pubkey: row.get(1)?,
-                    sub_task_id: row.get(2)?,
-                    requested: row.get(3)?,
-                    attempts: row.get::<_, i64>(4)? as u32,
-                    created_at: row.get(5)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(PendingPcsMeta {
+                        id: row.get(0)?,
+                        orchestrator_pubkey: row.get(1)?,
+                        sub_task_id: row.get(2)?,
+                        requested: row.get(3)?,
+                        attempts: row.get::<_, i64>(4)? as u32,
+                        created_at: row.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(rows)
+            Ok(rows)
+        })
     }
 
     /// The job JSON (with its proof) of the pending PCS job `id`.
     pub fn get_pending_pcs_by_id(&self, id: i64) -> anyhow::Result<Option<Vec<u8>>> {
-        let conn = self.conn.lock().unwrap();
-        let job_json = conn
-            .query_row(
-                "SELECT job_json FROM pending_pcs WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(job_json)
+        self.with_conn(|conn| {
+            let job_json = conn
+                .query_row(
+                    "SELECT job_json FROM pending_pcs WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(job_json)
+        })
     }
 
     pub fn delete_pending_pcs_by_id(&self, id: i64) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM pending_pcs WHERE id = ?1", params![id])?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM pending_pcs WHERE id = ?1", params![id])?;
+            release_free_pages(conn);
+            Ok(())
+        })
     }
 
     pub fn increment_pending_pcs_attempts(&self, id: i64) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE pending_pcs SET attempts = attempts + 1 WHERE id = ?1",
-            params![id],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE pending_pcs SET attempts = attempts + 1 WHERE id = ?1",
+                params![id],
+            )?;
+            Ok(())
+        })
     }
 
     /// Returns cached geo when `updated_at` is within the last 24 hours.
     pub fn get_cached_geo(&self) -> anyhow::Result<Option<GeoInfo>> {
         let now = unix_now();
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT latitude, longitude, country, city FROM geo_cache
-             WHERE id = 1 AND (?1 - updated_at) < ?2",
-        )?;
-        let mut rows = stmt.query(params![now, GEO_CACHE_TTL_SECS])?;
-        if let Some(row) = rows.next()? {
-            return Ok(Some(GeoInfo {
-                latitude: row.get(0)?,
-                longitude: row.get(1)?,
-                country: row.get(2)?,
-                city: row.get(3)?,
-            }));
-        }
-        Ok(None)
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT latitude, longitude, country, city FROM geo_cache
+                 WHERE id = 1 AND (?1 - updated_at) < ?2",
+            )?;
+            let mut rows = stmt.query(params![now, GEO_CACHE_TTL_SECS])?;
+            if let Some(row) = rows.next()? {
+                return Ok(Some(GeoInfo {
+                    latitude: row.get(0)?,
+                    longitude: row.get(1)?,
+                    country: row.get(2)?,
+                    city: row.get(3)?,
+                }));
+            }
+            Ok(None)
+        })
     }
 
     pub fn save_geo_cache(&self, geo: &GeoInfo) -> anyhow::Result<()> {
         let now = unix_now();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO geo_cache (id, latitude, longitude, country, city, updated_at)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET
-               latitude = excluded.latitude,
-               longitude = excluded.longitude,
-               country = excluded.country,
-               city = excluded.city,
-               updated_at = excluded.updated_at",
-            params![geo.latitude, geo.longitude, geo.country, geo.city, now],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO geo_cache (id, latitude, longitude, country, city, updated_at)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                   latitude = excluded.latitude,
+                   longitude = excluded.longitude,
+                   country = excluded.country,
+                   city = excluded.city,
+                   updated_at = excluded.updated_at",
+                params![geo.latitude, geo.longitude, geo.country, geo.city, now],
+            )?;
+            Ok(())
+        })
     }
 
     #[cfg(test)]
@@ -506,12 +610,13 @@ impl Storage {
         task_id: &str,
         created_at: i64,
     ) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE tasks SET created_at = ?1 WHERE orchestrator_pubkey = ?2 AND task_id = ?3",
-            params![created_at, orchestrator_pubkey, task_id],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tasks SET created_at = ?1 WHERE orchestrator_pubkey = ?2 AND task_id = ?3",
+                params![created_at, orchestrator_pubkey, task_id],
+            )?;
+            Ok(())
+        })
     }
 }
 
@@ -536,6 +641,68 @@ fn add_pending_pcs_requested(conn: &Connection) -> anyhow::Result<()> {
         [],
     )?;
     Ok(())
+}
+
+/// Puts the file in `auto_vacuum = INCREMENTAL`, rebuilding it once if it was
+/// made without. Results and proofs of tens of MB come and go, and without it
+/// the file keeps their pages: a testnet node's file reached 306 MB with
+/// 267 MB free, and its page cache counted against the container's memory.
+///
+/// The rebuild needs free disk space about the size of the live data. If it
+/// fails, the node starts anyway with the file as it was: it keeps growing,
+/// but the node still works.
+fn release_pages_incrementally(conn: &Connection) {
+    if let Err(e) = rebuild_for_incremental_vacuum(conn) {
+        tracing::warn!(error = %e, "[Storage] Could not rebuild the database; freed pages stay in the file");
+    }
+}
+
+fn rebuild_for_incremental_vacuum(conn: &Connection) -> anyhow::Result<()> {
+    const INCREMENTAL: i64 = 2;
+    let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+    if mode == INCREMENTAL {
+        return Ok(());
+    }
+    let bytes = |conn: &Connection| -> anyhow::Result<i64> {
+        let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        let size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        Ok(pages * size)
+    };
+    let before = bytes(conn)?;
+    let started = std::time::Instant::now();
+    conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+    tracing::info!(
+        before,
+        after = bytes(conn)?,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "[Storage] Rebuilt the database to release freed pages"
+    );
+    Ok(())
+}
+
+/// Returns the free pages to the file system. Called after deleting or
+/// shrinking rows that may hold large blobs. Best effort: the rows are already
+/// gone, so a failure here is logged, not returned. An error would make the
+/// caller skip what follows a successful delete (for a result: the challenge
+/// watch and keeping its PCS proof), and nothing would redo it.
+fn release_free_pages(conn: &Connection) {
+    if let Err(e) = step_incremental_vacuum(conn) {
+        tracing::warn!(error = %e, "[Storage] incremental_vacuum failed");
+    }
+}
+
+fn step_incremental_vacuum(conn: &Connection) -> anyhow::Result<()> {
+    // Each step of the pragma releases one page, so step it to the end.
+    let mut stmt = conn.prepare_cached("PRAGMA incremental_vacuum")?;
+    let mut rows = stmt.query([])?;
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
+fn count_pending_results(conn: &Connection) -> anyhow::Result<usize> {
+    let count: i64 =
+        conn.query_row("SELECT COUNT(*) FROM pending_results", [], |row| row.get(0))?;
+    Ok(count as usize)
 }
 
 fn unix_now() -> i64 {
@@ -894,5 +1061,140 @@ mod tests {
         // Opening it again does not add the column twice.
         Storage::new(path.to_str().unwrap()).unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn temp_db(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "wqc-node-{name}-{}-{}.db",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn file_len(path: &std::path::Path) -> u64 {
+        std::fs::metadata(path).unwrap().len()
+    }
+
+    // A file made without auto_vacuum keeps the pages of deleted blobs until
+    // it is rebuilt; opening it rebuilds it once.
+    #[test]
+    fn an_older_database_is_rebuilt_to_release_its_free_pages() {
+        let path = temp_db("vacuum-migration");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE junk (b BLOB)").unwrap();
+            conn.execute("INSERT INTO junk VALUES (?1)", params![vec![7u8; 4 << 20]])
+                .unwrap();
+            conn.execute_batch("DELETE FROM junk").unwrap();
+        }
+        assert!(file_len(&path) > 4 << 20);
+        let storage = Storage::new(path.to_str().unwrap()).unwrap();
+        assert!(file_len(&path) < 1 << 20, "{}", file_len(&path));
+        let mode: i64 = storage
+            .with_conn(|c| c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(mode, 2);
+        drop(storage);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // Delivering a large result gives its pages back, and the outbox count
+    // follows without a query.
+    #[test]
+    fn deleting_a_large_row_shrinks_the_file() {
+        let path = temp_db("vacuum-delete");
+        let storage = Storage::new(path.to_str().unwrap()).unwrap();
+        storage
+            .upsert_pending_result("orch", "s", &vec![7u8; 4 << 20])
+            .unwrap();
+        assert_eq!(storage.count_pending_results().unwrap(), 1);
+        assert!(file_len(&path) > 4 << 20);
+        storage.delete_pending_result("orch", "s").unwrap();
+        assert_eq!(storage.count_pending_results().unwrap(), 0);
+        assert!(file_len(&path) < 1 << 20, "{}", file_len(&path));
+
+        let job = pcs_job("p", false, &"A".repeat(4 << 20));
+        storage.upsert_pending_pcs("orch", "p", &job).unwrap();
+        assert!(file_len(&path) > 4 << 20);
+        storage.delete_pending_pcs("orch", "p").unwrap();
+        assert!(file_len(&path) < 1 << 20, "{}", file_len(&path));
+        drop(storage);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // Pruning old tasks and replacing an oversize result with a short one
+    // give their pages back too.
+    #[test]
+    fn pruning_or_shrinking_a_large_row_shrinks_the_file() {
+        let path = temp_db("vacuum-prune");
+        let storage = Storage::new(path.to_str().unwrap()).unwrap();
+        storage.save_task(&sample_task("done-1")).unwrap();
+        storage
+            .update_status("orch-pubkey", "done-1", "completed")
+            .unwrap();
+        storage
+            .set_task_created_at("orch-pubkey", "done-1", 1_000)
+            .unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tasks SET payload = ?1 WHERE task_id = 'done-1'",
+                    params!["A".repeat(4 << 20)],
+                )
+            })
+            .unwrap();
+        assert!(file_len(&path) > 4 << 20);
+        assert_eq!(storage.prune_terminal_tasks(2_000).unwrap(), 1);
+        assert!(file_len(&path) < 1 << 20, "{}", file_len(&path));
+
+        storage
+            .upsert_pending_result("orch", "s", &vec![7u8; 4 << 20])
+            .unwrap();
+        assert!(file_len(&path) > 4 << 20);
+        storage
+            .upsert_pending_result("orch", "s", b"failed")
+            .unwrap();
+        assert_eq!(storage.count_pending_results().unwrap(), 1);
+        assert!(file_len(&path) < 1 << 20, "{}", file_len(&path));
+        drop(storage);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // The retry loop lists ids and reads each body on its own.
+    #[test]
+    fn pending_results_are_listed_without_bodies() {
+        let storage = Storage::new(":memory:").unwrap();
+        storage
+            .upsert_pending_result("orch", "a", b"first")
+            .unwrap();
+        storage
+            .upsert_pending_result("orch", "b", b"second")
+            .unwrap();
+        let ids = storage.list_pending_result_ids().unwrap();
+        assert_eq!(ids.len(), 2);
+        let first = storage.get_pending_result(ids[0]).unwrap().unwrap();
+        assert_eq!(
+            (first.sub_task_id.as_str(), first.wire_body.as_slice()),
+            ("a", &b"first"[..])
+        );
+        storage.delete_pending_result("orch", "a").unwrap();
+        assert!(storage.get_pending_result(ids[0]).unwrap().is_none());
+    }
+
+    // On a multi-thread runtime a query runs in block_in_place, so a worker
+    // waiting on the lock does not hold the runtime.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queries_run_on_a_multi_thread_runtime() {
+        let storage = Arc::new(Storage::new(":memory:").unwrap());
+        storage.save_task(&sample_task("t")).unwrap();
+        let on_worker = Arc::clone(&storage);
+        let counts = tokio::spawn(async move { on_worker.count_tasks_by_status().unwrap() });
+        assert_eq!(counts.await.unwrap(), (1, 0, 0));
+        let on_blocking = Arc::clone(&storage);
+        let counts =
+            tokio::task::spawn_blocking(move || on_blocking.count_tasks_by_status().unwrap());
+        assert_eq!(counts.await.unwrap(), (1, 0, 0));
     }
 }
