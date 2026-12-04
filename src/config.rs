@@ -114,8 +114,10 @@ pub struct ChallengerConfig {
     /// a minute on a busy 4-vCPU devnet).
     pub margin_secs: u64,
     /// Settled tasks checked at once (`WQC_CHALLENGER_CONCURRENCY`, default 4, at most 64):
-    /// each holds its evidence (up to 256 MiB: about 1 GiB at 4) and recomputes the wrap
-    /// digest, which on a busy 4-vCPU host takes several times as long with four at once.
+    /// each holds its evidence (up to 256 MiB) and recomputes the wrap digest, which verifies
+    /// the root (about 300 MiB for one leaf) and rebuilds seven wrap layers of about 180 MB
+    /// one at a time. Four at once may take 2–3 GiB or more (not measured), and on a busy
+    /// 4-vCPU host each digest takes several times as long.
     pub concurrency: usize,
 }
 
