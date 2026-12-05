@@ -64,8 +64,8 @@ pub struct Bid {
 }
 
 /// The capability bits this node puts in every bid. Every bid sets bit 10 and
-/// signs its capacity fields in `signature_v2`, and sets bit 11: the node keeps a
-/// dispatch's `deadline_secs`.
+/// signs its capacity fields in `signature_v2`, sets bit 11: the node keeps a
+/// dispatch's `deadline_secs`, and sets bit 13: it reads only dispatches with `signature_v2`.
 pub fn bid_features(gates: &[String], config: &NodeConfig) -> u32 {
     features::node_features(
         gates,
@@ -79,6 +79,7 @@ pub fn bid_features(gates: &[String], config: &NodeConfig) -> u32 {
         },
     ) | features::FEATURE_SIGNED_CAPACITY
         | features::FEATURE_DISPATCH_DEADLINE
+        | features::FEATURE_SIGNED_DISPATCH
 }
 
 /// Returns true when this node should participate in the bidding round.
@@ -490,12 +491,17 @@ mod tests {
             work: None,
         };
         let key = config.signing_key.verifying_key();
-        // The bits `bid_client` sends: bit 10 is always among them.
+        // The bits `bid_client` sends: bits 10, 11 and 13 are always among them.
         let signed = bid_features(&["H".to_string()], &config);
         assert_ne!(signed & crate::domain::features::FEATURE_SIGNED_CAPACITY, 0);
         assert_ne!(
             signed & crate::domain::features::FEATURE_DISPATCH_DEADLINE,
             0
+        );
+        assert_ne!(
+            signed & crate::domain::features::FEATURE_SIGNED_DISPATCH,
+            0,
+            "the orchestrator sends signature_v2 only to nodes that say they need it"
         );
         let bid = build_signed_bid(&announcement, &config, 0, signed, None, None).expect("bid");
         assert_eq!(bid.max_bond_dim, 512);

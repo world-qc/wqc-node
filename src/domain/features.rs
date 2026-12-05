@@ -40,6 +40,10 @@ pub const FEATURE_DISPATCH_DEADLINE: u32 = 1 << 11;
 /// `GET /gates`). An older core returns noiseless counts for such a circuit, so the
 /// orchestrator sends it only to nodes with this bit (docs `p2p-protocols.md` §3).
 pub const FEATURE_NOISY_TERMINAL_SAMPLES: u32 = 1 << 12;
+/// This node verifies a dispatch's `signature_v2`, which covers every field it acts on
+/// (`noise_model` among them) in a layout that reads only one way, and refuses a dispatch
+/// without one (docs `p2p-protocols.md` §3.2). Set on every bid.
+pub const FEATURE_SIGNED_DISPATCH: u32 = 1 << 13;
 
 /// What this node proves as v2 (sv-stark) leaves. The other two need `proves`.
 #[derive(Clone, Copy, Debug, Default)]

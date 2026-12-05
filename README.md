@@ -166,7 +166,7 @@ Task ingress and results use **P2P only**—there is no `/submit` or webhook end
 
 1. **Bootstrap trust**: At startup the node `GET`s `WQC_BOOTSTRAP_URLS`, then dials the returned multiaddrs and pins that orchestrator PeerID.
 2. **Announcement authenticity**: Each `TaskAnnouncement` carries an orchestrator Ed25519 signature verified against the bootstrap `public_key_b64`.
-3. **Dispatch authenticity**: Each `SubTask` carries an orchestrator Ed25519 signature verified against the bootstrap `public_key_b64`.
+3. **Dispatch authenticity**: Each `SubTask` carries an orchestrator Ed25519 `signature_v2` verified against the bootstrap `public_key_b64`. It covers every field the node acts on, the noise model among them; the node advertises capability bit 13 and refuses a dispatch without it, so it needs an orchestrator that sends it.
 4. **Bid authenticity**: Each bid is signed with `WQC_NODE_PRIVATE_KEY` and includes a lottery proof for `bid_difficulty`.
 5. **Capability gating**: Gates from `wqc-core` `GET /gates` map to `supported_features`; the node skips announcements it cannot execute.
 6. **Trapdoor audits**: The orchestrator may inject golden sub-tasks; failures can lead to a ban on the orchestrator side.
