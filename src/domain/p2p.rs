@@ -165,16 +165,31 @@ pub fn verify_announcement_message(
 #[derive(Debug, Deserialize)]
 pub struct TaskDispatchMessage {
     pub sub_task: SubTask,
-    pub signature: String,
+    /// Over [`serialize_dispatch_payload_v2`]. The orchestrator sends it to nodes whose bid
+    /// carries [`crate::domain::features::FEATURE_SIGNED_DISPATCH`]; this node refuses a
+    /// dispatch without it. The v1 `signature` beside it is not read: its layout leaves out
+    /// `noise_model` and does not mark which optional fields are present.
+    #[serde(default)]
+    pub signature_v2: Option<String>,
 }
 
-/// Mirrors orchestrator `task.SerializeDispatchPayload` byte layout exactly.
-pub fn serialize_dispatch_payload(sub_task: &SubTask) -> Result<Vec<u8>, String> {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(sub_task.task_id.as_bytes());
-    payload.extend_from_slice(sub_task.parent_task_id.as_bytes());
-    payload.extend_from_slice(sub_task.circuit_id.as_bytes());
-    payload.extend_from_slice(sub_task.slice_id.as_bytes());
+/// Starts every v2 dispatch payload.
+const DISPATCH_V2_DOMAIN: &[u8] = b"wqc-dispatch-v2";
+
+/// Mirrors orchestrator `task.SerializeDispatchPayloadV2` (docs `p2p-protocols.md` §3.2):
+/// every string has a u32 big-endian length, every optional field a presence byte, and the
+/// fields whose zero means none are always written, so the bytes read only one way.
+/// `measurement_spec_hash` and `sv_leaf_qubits` are not in it; this node does not read them.
+pub fn serialize_dispatch_payload_v2(sub_task: &SubTask) -> Result<Vec<u8>, String> {
+    fn bytes(payload: &mut Vec<u8>, b: &[u8]) {
+        payload.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        payload.extend_from_slice(b);
+    }
+    let mut payload = DISPATCH_V2_DOMAIN.to_vec();
+    bytes(&mut payload, sub_task.task_id.as_bytes());
+    bytes(&mut payload, sub_task.parent_task_id.as_bytes());
+    bytes(&mut payload, sub_task.circuit_id.as_bytes());
+    bytes(&mut payload, sub_task.slice_id.as_bytes());
     payload.extend_from_slice(&sub_task.qubit_count.to_be_bytes());
     payload.extend_from_slice(&sub_task.original_qubit_count.to_be_bytes());
     payload.extend_from_slice(&sub_task.required_votes.to_be_bytes());
@@ -182,67 +197,67 @@ pub fn serialize_dispatch_payload(sub_task: &SubTask) -> Result<Vec<u8>, String>
     let assignments = &sub_task.slice_assignments;
     payload.extend_from_slice(&(assignments.len() as u32).to_be_bytes());
     for assignment in assignments {
-        payload.extend_from_slice(assignment.edge_id.as_bytes());
+        bytes(&mut payload, assignment.edge_id.as_bytes());
         payload.push(assignment.value);
     }
 
-    let circuit_json = circuit_signing_json(&sub_task.circuit)?;
-    payload.extend_from_slice(&(circuit_json.len() as u32).to_be_bytes());
-    payload.extend_from_slice(&circuit_json);
+    bytes(&mut payload, &circuit_signing_json(&sub_task.circuit)?);
     payload.extend_from_slice(&sub_task.mps_max_bond_dim.to_be_bytes());
-
-    let output_mode = sub_task.output_mode.as_bytes();
-    payload.extend_from_slice(&(output_mode.len() as u32).to_be_bytes());
-    payload.extend_from_slice(output_mode);
+    bytes(&mut payload, sub_task.output_mode.as_bytes());
     payload.extend_from_slice(&sub_task.shots.to_be_bytes());
     payload.extend_from_slice(&sub_task.classical_bit_count.to_be_bytes());
     payload.extend_from_slice(&sub_task.sample_seed.to_be_bytes());
-
-    let observables_json = format_observables_wire_json(&sub_task.observables);
-    payload.extend_from_slice(&(observables_json.len() as u32).to_be_bytes());
-    payload.extend_from_slice(observables_json.as_bytes());
+    bytes(
+        &mut payload,
+        format_observables_wire_json(&sub_task.observables).as_bytes(),
+    );
 
     let site_order = &sub_task.mps_site_order;
     payload.extend_from_slice(&(site_order.len() as u32).to_be_bytes());
     for q in site_order {
         payload.extend_from_slice(&q.to_be_bytes());
     }
+    bytes(&mut payload, sub_task.security_level.as_bytes());
+    payload.extend_from_slice(&sub_task.mps_time_split.to_be_bytes());
 
-    let security_level = sub_task.security_level.as_bytes();
-    payload.extend_from_slice(&(security_level.len() as u32).to_be_bytes());
-    payload.extend_from_slice(security_level);
-    // Match orchestrator: only present when a time split is set, so ordinary
-    // dispatches stay byte-identical to the pre-time-split wire.
-    if sub_task.mps_time_split != 0 {
-        payload.extend_from_slice(&sub_task.mps_time_split.to_be_bytes());
-    }
-    // Present only when the orchestrator attached a tree, so an MPS dispatch
-    // stays byte-identical and an old node rejects the tree signature.
-    if let Some(tree) = &sub_task.contraction_tree {
-        let tree_json = serde_json::to_vec(tree)
-            .map_err(|e| format!("marshal contraction tree for dispatch signing: {e}"))?;
-        payload.extend_from_slice(&(tree_json.len() as u32).to_be_bytes());
-        payload.extend_from_slice(&tree_json);
-    }
-    // Present only on a v2 leaf, after the tree, so a v1 dispatch stays byte-identical and
-    // an old node rejects a v2 one.
-    if sub_task.sv_leaf_rows != 0 {
-        payload.extend_from_slice(&sub_task.sv_leaf_rows.to_be_bytes());
-    }
-    // Present only on a segment, after the rows: the cut count, each cut and the index, as
-    // u32 big-endian. An unsegmented dispatch stays byte-identical, and an old node rejects a
-    // segment's signature.
-    if let Some(seg) = &sub_task.sv_segment {
-        payload.extend_from_slice(&(seg.cuts.len() as u32).to_be_bytes());
-        for c in &seg.cuts {
-            payload.extend_from_slice(&c.to_be_bytes());
+    match &sub_task.contraction_tree {
+        None => payload.push(0),
+        Some(tree) => {
+            let tree_json = serde_json::to_vec(tree)
+                .map_err(|e| format!("marshal contraction tree for dispatch signing: {e}"))?;
+            payload.push(1);
+            bytes(&mut payload, &tree_json);
         }
-        payload.extend_from_slice(&seg.index.to_be_bytes());
     }
-    // Present only when set, last, as u32 big-endian: a dispatch without it stays
-    // byte-identical, and an old node rejects the signature of one with it.
-    if sub_task.deadline_secs != 0 {
-        payload.extend_from_slice(&sub_task.deadline_secs.to_be_bytes());
+
+    payload.extend_from_slice(&sub_task.sv_leaf_rows.to_be_bytes());
+    match &sub_task.sv_segment {
+        None => payload.push(0),
+        Some(seg) => {
+            payload.push(1);
+            payload.extend_from_slice(&(seg.cuts.len() as u32).to_be_bytes());
+            for c in &seg.cuts {
+                payload.extend_from_slice(&c.to_be_bytes());
+            }
+            payload.extend_from_slice(&seg.index.to_be_bytes());
+        }
+    }
+    payload.extend_from_slice(&sub_task.deadline_secs.to_be_bytes());
+
+    match &sub_task.noise_model {
+        None => payload.push(0),
+        Some(noise) => {
+            payload.push(1);
+            let flags = u8::from(noise.depolarizing_p.is_some())
+                | (u8::from(noise.readout_error.is_some()) << 1);
+            payload.push(flags);
+            for p in [noise.depolarizing_p, noise.readout_error]
+                .into_iter()
+                .flatten()
+            {
+                payload.extend_from_slice(&p.to_bits().to_be_bytes());
+            }
+        }
     }
 
     Ok(payload)
@@ -446,16 +461,19 @@ fn format_go_float(val: f64) -> String {
 }
 
 pub fn verify_dispatch_signature(
-    sub_task: &SubTask,
-    signature_b64: &str,
+    message: &TaskDispatchMessage,
     orchestrator_public_key_b64: &str,
 ) -> Result<(), String> {
-    let payload = serialize_dispatch_payload(sub_task)?;
+    let signature = message
+        .signature_v2
+        .as_deref()
+        .ok_or_else(|| "dispatch has no signature_v2".to_string())?;
+    let payload = serialize_dispatch_payload_v2(&message.sub_task)?;
     verify_orchestrator_signature(
         &payload,
-        signature_b64,
+        signature,
         orchestrator_public_key_b64,
-        "dispatch",
+        "dispatch v2",
     )
 }
 
@@ -651,81 +669,6 @@ mod tests {
     }
 
     #[test]
-    fn serialize_dispatch_payload_layout_matches_orchestrator() {
-        let sub_task = SubTask {
-            task_id: "sub-task-1".to_string(),
-            parent_task_id: "parent-uuid".to_string(),
-            circuit_id: "abc123".to_string(),
-            qubit_count: 2,
-            original_qubit_count: 3,
-            slice_id: "01".to_string(),
-            slice_assignments: vec![SliceAssignment {
-                edge_id: "e_0".to_string(),
-                value: 1,
-            }],
-            circuit: vec![Gate {
-                r#type: "H".to_string(),
-                params: serde_json::json!([0]),
-            }],
-            required_votes: 2,
-            mps_max_bond_dim: 128,
-            ..Default::default()
-        };
-
-        let payload = serialize_dispatch_payload(&sub_task).expect("serialize dispatch payload");
-        let mut expected = Vec::new();
-        expected.extend_from_slice(b"sub-task-1");
-        expected.extend_from_slice(b"parent-uuid");
-        expected.extend_from_slice(b"abc123");
-        expected.extend_from_slice(b"01");
-        expected.extend_from_slice(&2u32.to_be_bytes());
-        expected.extend_from_slice(&3u32.to_be_bytes());
-        expected.extend_from_slice(&2u32.to_be_bytes());
-        expected.extend_from_slice(&1u32.to_be_bytes());
-        expected.extend_from_slice(b"e_0");
-        expected.push(1);
-        let circuit_json = br#"[{"type":"H","params":[0]}]"#;
-        expected.extend_from_slice(&(circuit_json.len() as u32).to_be_bytes());
-        expected.extend_from_slice(circuit_json);
-        expected.extend_from_slice(&128u32.to_be_bytes());
-        expected.extend_from_slice(&0u32.to_be_bytes()); // output_mode len
-        expected.extend_from_slice(&0u64.to_be_bytes()); // shots
-        expected.extend_from_slice(&0u32.to_be_bytes()); // classical_bit_count
-        expected.extend_from_slice(&0u64.to_be_bytes()); // sample_seed
-        expected.extend_from_slice(&2u32.to_be_bytes()); // observables_json_len
-        expected.extend_from_slice(b"[]"); // observables_json
-        expected.extend_from_slice(&0u32.to_be_bytes()); // mps_site_order_len
-        expected.extend_from_slice(&0u32.to_be_bytes()); // security_level_len
-        assert_eq!(payload, expected);
-    }
-
-    #[test]
-    fn serialize_dispatch_payload_appends_the_deadline_last() {
-        let seg = SubTask {
-            task_id: "s".to_string(),
-            sv_leaf_rows: 64,
-            sv_segment: Some(crate::domain::models::SvSegment {
-                cuts: vec![3],
-                index: 1,
-            }),
-            ..Default::default()
-        };
-        let without = serialize_dispatch_payload(&seg).expect("serialize");
-        let with = serialize_dispatch_payload(&SubTask {
-            deadline_secs: 105,
-            ..seg.clone()
-        })
-        .expect("serialize");
-        // A dispatch without a deadline keeps its bytes; one with it ends in the deadline.
-        let mut expected = without.clone();
-        expected.extend_from_slice(&105u32.to_be_bytes());
-        assert_eq!(with, expected);
-        let json = r#"{"task_id":"s","parent_task_id":"p","circuit_id":"c","qubit_count":1,"original_qubit_count":1,"slice_id":"0","required_votes":2,"deadline_secs":105}"#;
-        let read: SubTask = serde_json::from_str(json).expect("json");
-        assert_eq!(read.deadline_secs, 105);
-    }
-
-    #[test]
     fn go_json_float_matches_go_encoding_json() {
         // Expected strings are Go `json.Marshal(float64)` output.
         let cases: &[(f64, &str)] = &[
@@ -793,106 +736,6 @@ mod tests {
     }
 
     #[test]
-    fn serialize_dispatch_payload_includes_observables() {
-        let sub_task = SubTask {
-            task_id: "sub-task-1".to_string(),
-            parent_task_id: "parent-uuid".to_string(),
-            circuit_id: "abc123".to_string(),
-            qubit_count: 2,
-            original_qubit_count: 2,
-            slice_id: "0".to_string(),
-            slice_assignments: vec![],
-            circuit: vec![Gate {
-                r#type: "H".to_string(),
-                params: serde_json::json!([0]),
-            }],
-            required_votes: 2,
-            output_mode: "expectation".to_string(),
-            observables: vec![crate::domain::models::ObservableSpec {
-                id: "ZZ".to_string(),
-                terms: vec![crate::domain::models::PauliTerm {
-                    label: "ZZ".to_string(),
-                    coeff: crate::domain::models::ComplexCoeff {
-                        real: 1.0,
-                        imag: 0.0,
-                    },
-                }],
-            }],
-            ..Default::default()
-        };
-
-        let payload = serialize_dispatch_payload(&sub_task).expect("serialize");
-        let obs_json = br#"[{"id":"ZZ","terms":[{"coeff":{"imag":0.0,"real":1.0},"label":"ZZ"}]}]"#;
-        let mut tail = Vec::new();
-        tail.extend_from_slice(&(obs_json.len() as u32).to_be_bytes());
-        tail.extend_from_slice(obs_json);
-        tail.extend_from_slice(&0u32.to_be_bytes()); // mps_site_order_len
-        tail.extend_from_slice(&0u32.to_be_bytes()); // security_level_len
-        assert!(payload.ends_with(&tail));
-    }
-
-    #[test]
-    fn serialize_dispatch_payload_includes_site_order() {
-        let sub_task = SubTask {
-            task_id: "s".to_string(),
-            parent_task_id: "p".to_string(),
-            circuit_id: "c".to_string(),
-            qubit_count: 2,
-            original_qubit_count: 2,
-            slice_id: "0".to_string(),
-            mps_site_order: vec![1, 0],
-            ..Default::default()
-        };
-        let payload = serialize_dispatch_payload(&sub_task).expect("serialize");
-        let mut want_suffix = Vec::new();
-        want_suffix.extend_from_slice(&2u32.to_be_bytes());
-        want_suffix.extend_from_slice(b"[]");
-        want_suffix.extend_from_slice(&2u32.to_be_bytes());
-        want_suffix.extend_from_slice(&1u32.to_be_bytes());
-        want_suffix.extend_from_slice(&0u32.to_be_bytes());
-        want_suffix.extend_from_slice(&0u32.to_be_bytes()); // security_level_len
-        assert!(payload.ends_with(&want_suffix));
-    }
-
-    #[test]
-    fn serialize_dispatch_payload_includes_security_level() {
-        let sub_task = SubTask {
-            task_id: "s".to_string(),
-            parent_task_id: "p".to_string(),
-            circuit_id: "c".to_string(),
-            qubit_count: 2,
-            original_qubit_count: 2,
-            slice_id: "0".to_string(),
-            security_level: "low".to_string(),
-            ..Default::default()
-        };
-        let payload = serialize_dispatch_payload(&sub_task).expect("serialize");
-        let mut want_suffix = Vec::new();
-        want_suffix.extend_from_slice(&3u32.to_be_bytes());
-        want_suffix.extend_from_slice(b"low");
-        assert!(payload.ends_with(&want_suffix));
-    }
-
-    #[test]
-    fn serialize_dispatch_payload_includes_time_split_when_set() {
-        let sub_task = SubTask {
-            task_id: "s".to_string(),
-            parent_task_id: "p".to_string(),
-            circuit_id: "c".to_string(),
-            qubit_count: 2,
-            original_qubit_count: 2,
-            slice_id: "0".to_string(),
-            mps_time_split: 196,
-            ..Default::default()
-        };
-        let payload = serialize_dispatch_payload(&sub_task).expect("serialize");
-        let mut want_suffix = Vec::new();
-        want_suffix.extend_from_slice(&0u32.to_be_bytes()); // security_level_len
-        want_suffix.extend_from_slice(&196u32.to_be_bytes());
-        assert!(payload.ends_with(&want_suffix));
-    }
-
-    #[test]
     fn into_compute_request_maps_time_split_zero_to_none() {
         let req = SubTask {
             task_id: "s".into(),
@@ -940,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn serialize_dispatch_payload_appends_tree_and_leaves_mps_bytes_unchanged() {
+    fn dispatch_v2_marks_the_tree() {
         let bare = SubTask {
             task_id: "s".into(),
             parent_task_id: "p".into(),
@@ -950,7 +793,7 @@ mod tests {
             slice_id: "0".into(),
             ..Default::default()
         };
-        let plain = serialize_dispatch_payload(&bare).expect("plain");
+        let plain = serialize_dispatch_payload_v2(&bare).expect("plain");
         let tree_json =
             r#"{"nodes":[{"op":"contract","left":{"ket0":0},"right":{"gate":0}}],"peak_bytes":32}"#;
         let with_tree = SubTask {
@@ -971,14 +814,11 @@ mod tests {
             }),
             ..bare
         };
-        let signed = serialize_dispatch_payload(&with_tree).expect("tree");
-        assert!(signed.starts_with(&plain));
-        assert_ne!(signed, plain);
+        let signed = serialize_dispatch_payload_v2(&with_tree).expect("tree");
+        assert_eq!(signed.len(), plain.len() + 4 + tree_json.len());
         let json = serde_json::to_vec(with_tree.contraction_tree.as_ref().unwrap()).unwrap();
         assert_eq!(json, tree_json.as_bytes());
-        let mut suffix = (json.len() as u32).to_be_bytes().to_vec();
-        suffix.extend_from_slice(&json);
-        assert!(signed.ends_with(&suffix));
+        assert!(contains(&signed, &marked(&json)));
         let forwarded = with_tree.into_compute_request("peer");
         assert_eq!(
             forwarded.contraction_tree.unwrap().nodes.len(),
@@ -1008,10 +848,8 @@ mod tests {
             contraction_tree: Some(tree),
             ..Default::default()
         };
-        let signed = serialize_dispatch_payload(&sub).expect("tree");
-        let mut suffix = (tree_json.len() as u32).to_be_bytes().to_vec();
-        suffix.extend_from_slice(tree_json.as_bytes());
-        assert!(signed.ends_with(&suffix));
+        let signed = serialize_dispatch_payload_v2(&sub).expect("tree");
+        assert!(contains(&signed, &marked(tree_json.as_bytes())));
         let forwarded = sub.into_compute_request("peer");
         let body = serde_json::to_value(&forwarded).expect("request");
         assert_eq!(body["contraction_tree"]["kind"], "network");
@@ -1036,18 +874,15 @@ mod tests {
             contraction_tree: Some(tree),
             ..Default::default()
         };
-        let signed = serialize_dispatch_payload(&sub).expect("tree");
-        let mut suffix = (tree_json.len() as u32).to_be_bytes().to_vec();
-        suffix.extend_from_slice(tree_json.as_bytes());
-        assert!(signed.ends_with(&suffix));
+        let signed = serialize_dispatch_payload_v2(&sub).expect("tree");
+        assert!(contains(&signed, &marked(tree_json.as_bytes())));
         let body = serde_json::to_value(sub.into_compute_request("peer")).expect("request");
         assert_eq!(body["contraction_tree"]["nodes"][0]["left"]["control"], 0);
         assert_eq!(body["contraction_tree"]["nodes"][0]["right"]["target"], 0);
     }
 
-    /// The orchestrator's `TestSerializeDispatchPayloadAppendsSvLeafRowsOnlyWhenSet`.
     #[test]
-    fn serialize_dispatch_payload_appends_sv_leaf_rows_only_when_set() {
+    fn dispatch_v2_signs_the_leaf_rows_and_segment() {
         let base = SubTask {
             task_id: "s".into(),
             parent_task_id: "p".into(),
@@ -1071,15 +906,15 @@ mod tests {
             classical_bit_count: 1,
             ..Default::default()
         };
-        let plain = serialize_dispatch_payload(&base).expect("plain");
+        let plain = serialize_dispatch_payload_v2(&base).expect("plain");
         let v2 = SubTask {
             sv_leaf_rows: 1 << 20,
             ..base
         };
-        let signed = serialize_dispatch_payload(&v2).expect("v2");
-        let mut want = plain.clone();
-        want.extend_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, 0]);
-        assert_eq!(signed, want);
+        let signed = serialize_dispatch_payload_v2(&v2).expect("v2");
+        assert_eq!(signed.len(), plain.len());
+        // The rows, then no segment.
+        assert!(contains(&signed, &[0, 0, 0, 0, 0, 0x10, 0, 0, 0]));
 
         let req = v2.clone().into_compute_request("peer");
         assert_eq!(req.sv_leaf_rows, Some(1 << 20));
@@ -1090,7 +925,7 @@ mod tests {
             "no segment on an uncut leaf"
         );
 
-        // A segment appends the cut count, each cut and the index after the rows, and is
+        // A segment is marked present, then its cut count, each cut and the index, and is
         // forwarded to core as it came.
         let seg = SubTask {
             sv_segment: Some(crate::domain::models::SvSegment {
@@ -1099,10 +934,12 @@ mod tests {
             }),
             ..v2
         };
-        let signed_seg = serialize_dispatch_payload(&seg).expect("segment");
-        let mut want_seg = signed.clone();
-        want_seg.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0, 1]);
-        assert_eq!(signed_seg, want_seg);
+        let signed_seg = serialize_dispatch_payload_v2(&seg).expect("segment");
+        assert_eq!(signed_seg.len(), signed.len() + 16);
+        assert!(contains(
+            &signed_seg,
+            &[0, 0x10, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 9, 0, 0, 0, 1]
+        ));
         let body = serde_json::to_value(seg.into_compute_request("peer")).expect("request");
         assert_eq!(
             body["sv_segment"],
@@ -1119,5 +956,226 @@ mod tests {
         assert_eq!(sub.sv_leaf_rows, 0);
         let body = serde_json::to_value(sub.into_compute_request("peer")).expect("request");
         assert!(body.get("sv_leaf_rows").is_none());
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// A present optional field: 1, its u32 big-endian length, its bytes.
+    fn marked(json: &[u8]) -> Vec<u8> {
+        let mut out = vec![1u8];
+        out.extend_from_slice(&(json.len() as u32).to_be_bytes());
+        out.extend_from_slice(json);
+        out
+    }
+
+    /// The orchestrator's `dispatchV2Fixture` (`TestSerializeDispatchPayloadV2GoldenVector`):
+    /// every field the v2 layout covers, read from the same JSON, must give the same bytes.
+    const DISPATCH_V2_FIXTURE: &str = concat!(
+        r#"{"task_id":"sub-1","parent_task_id":"parent-1","circuit_id":"c0ffee","#,
+        r#""qubit_count":3,"original_qubit_count":4,"slice_id":"02","#,
+        r#""slice_assignments":[{"edge_id":"e_0","value":1},{"edge_id":"e_12","value":0}],"#,
+        r#""circuit":[{"type":"H","params":[0]},{"type":"RY","params":[1,1.1500000000000001]},{"type":"CNOT","params":[0,1]}],"#,
+        r#""required_votes":2,"mps_max_bond_dim":64,"mps_time_split":2,"mps_site_order":[2,0,1],"#,
+        r#""output_mode":"sample_counts","classical_bit_count":3,"shots":1024,"sample_seed":987654321,"#,
+        r#""measurement_spec_hash":"ab","#,
+        r#""observables":[{"id":"z0","terms":[{"label":"Z","coeff":{"real":0.5,"imag":-0.000001}}]}],"#,
+        r#""noise_model":{"depolarizing_p":0.001,"readout_error":0.02},"security_level":"high","#,
+        r#""contraction_tree":{"kind":"network","nodes":[{"op":"contract","left":{"ket0":0},"right":{"gate":0}},"#,
+        r#"{"op":"contract","left":{"control":1},"right":{"target":1}},{"op":"contract","left":{"bra0":0},"right":{"node":0}}],"peak_bytes":384},"#,
+        r#""sv_leaf_rows":4096,"sv_segment":{"cuts":[1],"index":1},"sv_leaf_qubits":3,"deadline_secs":120}"#
+    );
+    const DISPATCH_V2_FIXTURE_SHA256: &str =
+        "a2e3e301e34f155a0fcf7b02c6995d43af15a3adae94d644f5e931cf3074ae29";
+
+    #[test]
+    fn dispatch_v2_golden() {
+        use sha2::{Digest, Sha256};
+        let sub: SubTask = serde_json::from_str(DISPATCH_V2_FIXTURE).expect("fixture");
+        let payload = serialize_dispatch_payload_v2(&sub).expect("serialize");
+        assert_eq!(
+            hex::encode(Sha256::digest(&payload)),
+            DISPATCH_V2_FIXTURE_SHA256,
+            "payload {}",
+            hex::encode(&payload)
+        );
+    }
+
+    /// The orchestrator's `TestSerializeDispatchPayloadV2Layout`.
+    #[test]
+    fn dispatch_v2_layout() {
+        let sub = SubTask {
+            task_id: "s".into(),
+            parent_task_id: "p".into(),
+            circuit_id: "c".into(),
+            slice_id: "0".into(),
+            qubit_count: 1,
+            original_qubit_count: 1,
+            required_votes: 1,
+            circuit: vec![Gate {
+                r#type: "H".into(),
+                params: serde_json::json!([0]),
+            }],
+            noise_model: Some(crate::domain::models::NoiseModel {
+                depolarizing_p: None,
+                readout_error: Some(0.25),
+            }),
+            ..Default::default()
+        };
+        let mut want = b"wqc-dispatch-v2".to_vec();
+        for text in ["s", "p", "c", "0"] {
+            want.extend_from_slice(&(text.len() as u32).to_be_bytes());
+            want.extend_from_slice(text.as_bytes());
+        }
+        for n in [1u32, 1, 1, 0] {
+            want.extend_from_slice(&n.to_be_bytes());
+        }
+        let circuit = br#"[{"type":"H","params":[0]}]"#;
+        want.extend_from_slice(&(circuit.len() as u32).to_be_bytes());
+        want.extend_from_slice(circuit);
+        want.extend_from_slice(&0u32.to_be_bytes()); // mps_max_bond_dim
+        want.extend_from_slice(&0u32.to_be_bytes()); // output_mode
+        want.extend_from_slice(&0u64.to_be_bytes()); // shots
+        want.extend_from_slice(&0u32.to_be_bytes()); // classical_bit_count
+        want.extend_from_slice(&0u64.to_be_bytes()); // sample_seed
+        want.extend_from_slice(&2u32.to_be_bytes());
+        want.extend_from_slice(b"[]"); // observables
+        want.extend_from_slice(&0u32.to_be_bytes()); // mps_site_order
+        want.extend_from_slice(&0u32.to_be_bytes()); // security_level
+        want.extend_from_slice(&0u32.to_be_bytes()); // mps_time_split
+        want.push(0); // no tree
+        want.extend_from_slice(&0u64.to_be_bytes()); // sv_leaf_rows
+        want.push(0); // no segment
+        want.extend_from_slice(&0u32.to_be_bytes()); // deadline_secs
+        want.extend_from_slice(&[1, 2]); // noise, readout_error only
+        want.extend_from_slice(&0.25f64.to_bits().to_be_bytes());
+        assert_eq!(serialize_dispatch_payload_v2(&sub).unwrap(), want);
+    }
+
+    /// One signature fits one dispatch: fields that the v1 layout could not tell apart differ.
+    #[test]
+    fn dispatch_v2_reads_one_way() {
+        let base = SubTask {
+            task_id: "s".into(),
+            parent_task_id: "p".into(),
+            circuit_id: "c".into(),
+            slice_id: "0".into(),
+            required_votes: 1,
+            ..Default::default()
+        };
+        let noise = |d: Option<f64>, r: Option<f64>| {
+            Some(crate::domain::models::NoiseModel {
+                depolarizing_p: d,
+                readout_error: r,
+            })
+        };
+        let pairs = [
+            (
+                SubTask {
+                    mps_time_split: 120,
+                    ..base.clone()
+                },
+                SubTask {
+                    deadline_secs: 120,
+                    ..base.clone()
+                },
+            ),
+            (
+                SubTask {
+                    sv_leaf_rows: 7 << 32 | 9,
+                    ..base.clone()
+                },
+                SubTask {
+                    mps_time_split: 7,
+                    deadline_secs: 9,
+                    ..base.clone()
+                },
+            ),
+            (
+                SubTask {
+                    noise_model: noise(Some(0.01), None),
+                    ..base.clone()
+                },
+                base.clone(),
+            ),
+            (
+                SubTask {
+                    noise_model: noise(None, None),
+                    ..base.clone()
+                },
+                base.clone(),
+            ),
+            (
+                SubTask {
+                    noise_model: noise(Some(0.0), None),
+                    ..base.clone()
+                },
+                SubTask {
+                    noise_model: noise(None, Some(0.0)),
+                    ..base.clone()
+                },
+            ),
+            (
+                SubTask {
+                    task_id: "sp".into(),
+                    parent_task_id: String::new(),
+                    ..base.clone()
+                },
+                base.clone(),
+            ),
+        ];
+        for (i, (a, b)) in pairs.iter().enumerate() {
+            assert_ne!(
+                serialize_dispatch_payload_v2(a).unwrap(),
+                serialize_dispatch_payload_v2(b).unwrap(),
+                "pair {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dispatch_needs_its_signature_v2() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let public = STANDARD.encode(key.verifying_key().to_bytes());
+        let sub: SubTask = serde_json::from_str(DISPATCH_V2_FIXTURE).expect("fixture");
+        let sig = STANDARD.encode(
+            key.sign(&serialize_dispatch_payload_v2(&sub).unwrap())
+                .to_bytes(),
+        );
+        let message = |sub_task: SubTask, signature_v2: Option<String>| TaskDispatchMessage {
+            sub_task,
+            signature_v2,
+        };
+
+        assert!(
+            verify_dispatch_signature(&message(sub.clone(), Some(sig.clone())), &public).is_ok()
+        );
+        // Without signature_v2 a dispatch is refused, whatever its v1 signature says.
+        let err = verify_dispatch_signature(&message(sub.clone(), None), &public).unwrap_err();
+        assert!(err.contains("no signature_v2"), "{err}");
+        // A changed or dropped noise model fails.
+        let mut louder = sub.clone();
+        louder.noise_model.as_mut().unwrap().depolarizing_p = Some(0.5);
+        assert!(verify_dispatch_signature(&message(louder, Some(sig.clone())), &public).is_err());
+        let mut quiet = sub.clone();
+        quiet.noise_model = None;
+        assert!(verify_dispatch_signature(&message(quiet, Some(sig.clone())), &public).is_err());
+        // A time split read as a deadline fails.
+        let mut moved = sub;
+        moved.deadline_secs = moved.mps_time_split;
+        moved.mps_time_split = 0;
+        assert!(verify_dispatch_signature(&message(moved, Some(sig)), &public).is_err());
+    }
+
+    /// The orchestrator's dispatch JSON carries both signatures; only v2 is read.
+    #[test]
+    fn a_dispatch_message_reads_with_both_signatures() {
+        let raw = format!(
+            r#"{{"sub_task":{DISPATCH_V2_FIXTURE},"signature":"djE=","signature_v2":"djI="}}"#
+        );
+        let message: TaskDispatchMessage = serde_json::from_str(&raw).expect("message");
+        assert_eq!(message.signature_v2.as_deref(), Some("djI="));
     }
 }

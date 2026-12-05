@@ -24,7 +24,7 @@ pub async fn handle_dispatch_stream(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("orchestrator public key not configured"))?;
 
-    verify_dispatch_signature(&message.sub_task, &message.signature, orchestrator_pubkey)
+    verify_dispatch_signature(&message, orchestrator_pubkey)
         .map_err(|e| anyhow::anyhow!("dispatch rejected: {e}"))?;
 
     let deadline_secs =
