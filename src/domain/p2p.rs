@@ -982,11 +982,12 @@ mod tests {
         r#""measurement_spec_hash":"ab","#,
         r#""observables":[{"id":"z0","terms":[{"label":"Z","coeff":{"real":0.5,"imag":-0.000001}}]}],"#,
         r#""noise_model":{"depolarizing_p":0.001,"readout_error":0.02},"security_level":"high","#,
-        r#""contraction_tree":{"nodes":[{"op":"contract","left":{"ket0":0},"right":{"gate":0}}],"peak_bytes":32},"#,
+        r#""contraction_tree":{"kind":"network","nodes":[{"op":"contract","left":{"ket0":0},"right":{"gate":0}},"#,
+        r#"{"op":"contract","left":{"control":1},"right":{"target":1}},{"op":"contract","left":{"bra0":0},"right":{"node":0}}],"peak_bytes":384},"#,
         r#""sv_leaf_rows":4096,"sv_segment":{"cuts":[1],"index":1},"sv_leaf_qubits":3,"deadline_secs":120}"#
     );
     const DISPATCH_V2_FIXTURE_SHA256: &str =
-        "d5f4556a15acde61d9ca8703e72d1f306e9db792d7676473ad2f4b8bdbf1903c";
+        "a2e3e301e34f155a0fcf7b02c6995d43af15a3adae94d644f5e931cf3074ae29";
 
     #[test]
     fn dispatch_v2_golden() {
