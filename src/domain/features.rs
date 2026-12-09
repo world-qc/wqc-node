@@ -44,6 +44,11 @@ pub const FEATURE_NOISY_TERMINAL_SAMPLES: u32 = 1 << 12;
 /// (`noise_model` among them) in a layout that reads only one way, and refuses a dispatch
 /// without one (docs `p2p-protocols.md` §3.2). Set on every bid.
 pub const FEATURE_SIGNED_DISPATCH: u32 = 1 << 13;
+/// This node's wqc-core draws shots, mid-circuit outcomes, RESET and noise from the generator
+/// of zk-STARK.md §7.1 (wqc-core lists `SAMPLING_RNG_CHACHA20` in `GET /gates`). An older core
+/// returns other counts for the same seed, so the orchestrator sends a `sample_counts` task
+/// only to nodes with this bit (docs `p2p-protocols.md` §4).
+pub const FEATURE_SAMPLING_RNG: u32 = 1 << 14;
 
 /// What this node proves as v2 (sv-stark) leaves. The other two need `proves`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -82,6 +87,9 @@ fn apply_gate_feature(features: &mut u32, gate: &str) {
         }
         "NOISY_TERMINAL_SAMPLES" => {
             *features |= FEATURE_NOISY_TERMINAL_SAMPLES;
+        }
+        "SAMPLING_RNG_CHACHA20" => {
+            *features |= FEATURE_SAMPLING_RNG;
         }
         _ => {}
     }
@@ -283,6 +291,47 @@ mod tests {
         let required = FEATURE_STANDARD_GATES | FEATURE_NOISY_TERMINAL_SAMPLES;
         assert!(!supports_required_features(older, required));
         assert!(supports_required_features(newer, required));
+    }
+
+    // A core that draws by the generator of zk-STARK.md §7.1 says so in its
+    // gate list; a node with an older core, whose counts for the same seed
+    // differ, does not bid on a sample_counts task.
+    #[test]
+    fn core_sampling_generator_sets_its_bit() {
+        let older = features_from_gates(&["CNOT".into(), "NOISY_TERMINAL_SAMPLES".into()]);
+        let newer = features_from_gates(&[
+            "CNOT".into(),
+            "NOISY_TERMINAL_SAMPLES".into(),
+            "SAMPLING_RNG_CHACHA20".into(),
+        ]);
+        assert_eq!(newer, older | FEATURE_SAMPLING_RNG);
+        let required = FEATURE_STANDARD_GATES | FEATURE_SAMPLING_RNG;
+        assert!(!supports_required_features(older, required));
+        assert!(supports_required_features(newer, required));
+    }
+
+    // The bit numbers are wire: the orchestrator asks for the same ones
+    // (p2p-protocols.md §4), and nothing else would notice one side moving.
+    #[test]
+    fn feature_bits_keep_their_numbers() {
+        for (name, got, bit) in [
+            ("standard gates", FEATURE_STANDARD_GATES, 0),
+            ("custom unitary", FEATURE_CUSTOM_UNITARY, 1),
+            ("network gate split", FEATURE_NETWORK_GATE_SPLIT, 3),
+            ("work budget", FEATURE_WORK_BUDGET, 4),
+            ("sv-stark v2", FEATURE_SV_STARK_V2, 5),
+            ("sv-stark dynamic", FEATURE_SV_STARK_DYNAMIC, 6),
+            ("sv state outputs", FEATURE_SV_STATE_OUTPUTS, 7),
+            ("sv segments", FEATURE_SV_SEGMENTS, 8),
+            ("sv wide leaves", FEATURE_SV_WIDE_LEAVES, 9),
+            ("signed capacity", FEATURE_SIGNED_CAPACITY, 10),
+            ("dispatch deadline", FEATURE_DISPATCH_DEADLINE, 11),
+            ("noisy terminal samples", FEATURE_NOISY_TERMINAL_SAMPLES, 12),
+            ("signed dispatch", FEATURE_SIGNED_DISPATCH, 13),
+            ("sampling rng", FEATURE_SAMPLING_RNG, 14),
+        ] {
+            assert_eq!(got, 1u32 << bit, "{name}");
+        }
     }
 }
 
