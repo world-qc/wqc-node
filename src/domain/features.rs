@@ -309,6 +309,30 @@ mod tests {
         assert!(!supports_required_features(older, required));
         assert!(supports_required_features(newer, required));
     }
+
+    // The bit numbers are wire: the orchestrator asks for the same ones
+    // (p2p-protocols.md §4), and nothing else would notice one side moving.
+    #[test]
+    fn feature_bits_keep_their_numbers() {
+        for (name, got, bit) in [
+            ("standard gates", FEATURE_STANDARD_GATES, 0),
+            ("custom unitary", FEATURE_CUSTOM_UNITARY, 1),
+            ("network gate split", FEATURE_NETWORK_GATE_SPLIT, 3),
+            ("work budget", FEATURE_WORK_BUDGET, 4),
+            ("sv-stark v2", FEATURE_SV_STARK_V2, 5),
+            ("sv-stark dynamic", FEATURE_SV_STARK_DYNAMIC, 6),
+            ("sv state outputs", FEATURE_SV_STATE_OUTPUTS, 7),
+            ("sv segments", FEATURE_SV_SEGMENTS, 8),
+            ("sv wide leaves", FEATURE_SV_WIDE_LEAVES, 9),
+            ("signed capacity", FEATURE_SIGNED_CAPACITY, 10),
+            ("dispatch deadline", FEATURE_DISPATCH_DEADLINE, 11),
+            ("noisy terminal samples", FEATURE_NOISY_TERMINAL_SAMPLES, 12),
+            ("signed dispatch", FEATURE_SIGNED_DISPATCH, 13),
+            ("sampling rng", FEATURE_SAMPLING_RNG, 14),
+        ] {
+            assert_eq!(got, 1u32 << bit, "{name}");
+        }
+    }
 }
 
 #[cfg(test)]
