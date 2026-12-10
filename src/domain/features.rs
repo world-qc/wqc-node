@@ -49,6 +49,12 @@ pub const FEATURE_SIGNED_DISPATCH: u32 = 1 << 13;
 /// returns other counts for the same seed, so the orchestrator sends a `sample_counts` task
 /// only to nodes with this bit (docs `p2p-protocols.md` §4).
 pub const FEATURE_SAMPLING_RNG: u32 = 1 << 14;
+/// This node's wqc-core draws a mid-circuit MEASURE from the marginal of the state reached, not
+/// of its 1e-4 grid, and carries that state in the trajectory witness (zk-STARK.md §7.1; wqc-core
+/// lists `MEASURE_EXACT_MARGINAL` in `GET /gates`). An older core returns other counts for the
+/// same seed, so the orchestrator sends a per-shot `sample_counts` task proved by v1 leaves only
+/// to nodes with this bit (docs `p2p-protocols.md` §4).
+pub const FEATURE_MEASURE_EXACT_MARGINAL: u32 = 1 << 15;
 
 /// What this node proves as v2 (sv-stark) leaves. The other two need `proves`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -90,6 +96,9 @@ fn apply_gate_feature(features: &mut u32, gate: &str) {
         }
         "SAMPLING_RNG_CHACHA20" => {
             *features |= FEATURE_SAMPLING_RNG;
+        }
+        "MEASURE_EXACT_MARGINAL" => {
+            *features |= FEATURE_MEASURE_EXACT_MARGINAL;
         }
         _ => {}
     }
@@ -310,6 +319,23 @@ mod tests {
         assert!(supports_required_features(newer, required));
     }
 
+    // A core that draws a MEASURE from the exact marginal says so in its gate
+    // list; a node with an older core, whose counts for the same seed differ
+    // and whose proofs an older verifier refuses, does not bid on such a task.
+    #[test]
+    fn core_exact_marginal_sets_its_bit() {
+        let older = features_from_gates(&["CNOT".into(), "SAMPLING_RNG_CHACHA20".into()]);
+        let newer = features_from_gates(&[
+            "CNOT".into(),
+            "SAMPLING_RNG_CHACHA20".into(),
+            "MEASURE_EXACT_MARGINAL".into(),
+        ]);
+        assert_eq!(newer, older | FEATURE_MEASURE_EXACT_MARGINAL);
+        let required = FEATURE_STANDARD_GATES | FEATURE_MEASURE_EXACT_MARGINAL;
+        assert!(!supports_required_features(older, required));
+        assert!(supports_required_features(newer, required));
+    }
+
     // The bit numbers are wire: the orchestrator asks for the same ones
     // (p2p-protocols.md §4), and nothing else would notice one side moving.
     #[test]
@@ -329,6 +355,7 @@ mod tests {
             ("noisy terminal samples", FEATURE_NOISY_TERMINAL_SAMPLES, 12),
             ("signed dispatch", FEATURE_SIGNED_DISPATCH, 13),
             ("sampling rng", FEATURE_SAMPLING_RNG, 14),
+            ("measure exact marginal", FEATURE_MEASURE_EXACT_MARGINAL, 15),
         ] {
             assert_eq!(got, 1u32 << bit, "{name}");
         }
