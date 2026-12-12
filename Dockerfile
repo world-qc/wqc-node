@@ -38,10 +38,10 @@ RUN set -eux; \
       export CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++; \
       export AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar; \
       export CARGO_TERM_PROGRESS_WHEN=never; \
-      cargo build --release --target x86_64-unknown-linux-gnu; \
+      cargo build --release --locked --target x86_64-unknown-linux-gnu; \
       rm -f target/x86_64-unknown-linux-gnu/release/deps/wqc_node*; \
     else \
-      cargo build --release; \
+      cargo build --release --locked; \
       rm -f target/release/deps/wqc_node*; \
     fi
 
@@ -55,10 +55,10 @@ RUN set -eux; \
       export CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++; \
       export AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar; \
       export CARGO_TERM_PROGRESS_WHEN=never; \
-      cargo build --release --target x86_64-unknown-linux-gnu; \
+      cargo build --release --locked --target x86_64-unknown-linux-gnu; \
       cp target/x86_64-unknown-linux-gnu/release/wqc-node /usr/local/bin/wqc-node; \
     else \
-      cargo build --release; \
+      cargo build --release --locked; \
       cp target/release/wqc-node /usr/local/bin/wqc-node; \
     fi; \
     cp Cargo.lock /Cargo.lock
