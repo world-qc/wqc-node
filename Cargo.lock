@@ -1966,7 +1966,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.5",
 ]
 
 [[package]]
@@ -7700,7 +7700,7 @@ dependencies = [
 [[package]]
 name = "wqc-sv-stark"
 version = "0.1.0"
-source = "git+https://github.com/world-qc/wqc-stark-engine.git?branch=main#05b51442c73b6d21a39a029541ce241f57cfd28e"
+source = "git+https://github.com/world-qc/wqc-stark-engine.git?branch=main#ea3c2272a1bef26d0a48edc4ccf7a6d796a01c86"
 dependencies = [
  "base64 0.22.1",
  "libm",
