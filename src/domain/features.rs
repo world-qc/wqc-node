@@ -55,6 +55,12 @@ pub const FEATURE_SAMPLING_RNG: u32 = 1 << 14;
 /// same seed, so the orchestrator sends a per-shot `sample_counts` task proved by v1 leaves only
 /// to nodes with this bit (docs `p2p-protocols.md` §4).
 pub const FEATURE_MEASURE_EXACT_MARGINAL: u32 = 1 << 15;
+/// This node's wqc-core computes v1 results with the same bits on every platform (pure-Rust
+/// libm and a GEMM that sums in a fixed order; wqc-core lists `V1_PORTABLE_MATH` in
+/// `GET /gates`). An older core's last bit differs by platform, which can land a vote on another
+/// grid point, so the orchestrator sends a task computed by v1 leaves only to nodes with this bit
+/// (docs `p2p-protocols.md` §4).
+pub const FEATURE_V1_PORTABLE_MATH: u32 = 1 << 16;
 
 /// What this node proves as v2 (sv-stark) leaves. The other two need `proves`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -99,6 +105,9 @@ fn apply_gate_feature(features: &mut u32, gate: &str) {
         }
         "MEASURE_EXACT_MARGINAL" => {
             *features |= FEATURE_MEASURE_EXACT_MARGINAL;
+        }
+        "V1_PORTABLE_MATH" => {
+            *features |= FEATURE_V1_PORTABLE_MATH;
         }
         _ => {}
     }
@@ -336,6 +345,23 @@ mod tests {
         assert!(supports_required_features(newer, required));
     }
 
+    // A core whose v1 results have the same bits on every platform says so in
+    // its gate list; a node with an older core, whose last bit can differ from
+    // the quorum's, does not bid on a task computed by v1 leaves.
+    #[test]
+    fn core_portable_math_sets_its_bit() {
+        let older = features_from_gates(&["CNOT".into(), "MEASURE_EXACT_MARGINAL".into()]);
+        let newer = features_from_gates(&[
+            "CNOT".into(),
+            "MEASURE_EXACT_MARGINAL".into(),
+            "V1_PORTABLE_MATH".into(),
+        ]);
+        assert_eq!(newer, older | FEATURE_V1_PORTABLE_MATH);
+        let required = FEATURE_STANDARD_GATES | FEATURE_V1_PORTABLE_MATH;
+        assert!(!supports_required_features(older, required));
+        assert!(supports_required_features(newer, required));
+    }
+
     // The bit numbers are wire: the orchestrator asks for the same ones
     // (p2p-protocols.md §4), and nothing else would notice one side moving.
     #[test]
@@ -356,6 +382,7 @@ mod tests {
             ("signed dispatch", FEATURE_SIGNED_DISPATCH, 13),
             ("sampling rng", FEATURE_SAMPLING_RNG, 14),
             ("measure exact marginal", FEATURE_MEASURE_EXACT_MARGINAL, 15),
+            ("v1 portable math", FEATURE_V1_PORTABLE_MATH, 16),
         ] {
             assert_eq!(got, 1u32 << bit, "{name}");
         }
