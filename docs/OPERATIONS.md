@@ -19,7 +19,7 @@ Before starting a node, confirm all of the following:
 
 | Process | Default port | Role |
 | :--- | :--- | :--- |
-| `wqc-node` libp2p | `4002` (`WQC_P2P_LISTEN_PORT`) | Swarm traffic (TCP + QUIC) |
+| `wqc-node` libp2p | `4002` (`WQC_P2P_LISTEN_PORT`) | Swarm traffic (TCP + QUIC). At most 64 inbound connections established, 16 in their handshake and 4 per peer; the node dials the orchestrator itself, so that connection is not counted. Strangers who fill the 64 also keep honest gossip peers out, but not the orchestrator |
 | `wqc-node` HTTP | `8080` (`WQC_HTTP_PORT`) | Admin: `/health`, `/status`, **`/metrics`** |
 | `wqc-core` | `3000` or unix socket | Circuit simulation + STARK proving |
 | `wqc-orchestrator` libp2p | `4001` | Bootstrap peer for nodes |
@@ -90,6 +90,7 @@ cargo run --release
 | `WQC_WORK_UNKNOWN_SECS` | `30` | What each held sub-task without announced work counts toward the queue. |
 | `WQC_DATABASE_URL` | `sqlite:wqc-node.db` | Relative path is under the process working directory. |
 | `WQC_P2P_LISTEN_PORT` | `4002` | Bind `0.0.0.0` on TCP and QUIC. |
+| `WQC_HTTP_HOST` | `0.0.0.0` | Admin API bind address. Set `127.0.0.1` unless something off the host reads it (GKE probes and scrapes do). |
 | `WQC_HTTP_PORT` | `8080` | Admin API only. |
 | `WQC_RESULT_RETRY_INTERVAL_SECS` | `5` | Interval for background P2P result outbox retries. |
 | `WQC_TASK_RETENTION_SECS` | `86400` | Age after which `completed`/`failed` `tasks` rows are deleted. `0` disables prune. |
