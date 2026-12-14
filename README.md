@@ -132,6 +132,7 @@ WQC_P2P_LISTEN_PORT: "4002"
 | `WQC_CORE_HEALTH_FAIL_THRESHOLD` | no | `3` | Consecutive unreachable core errors before opening the health-gate. |
 | `WQC_CORE_HEALTH_BACKOFF_SECS` | no | `30` | Seconds to skip core `/compute` and `/leaf_pcs` prove calls while the gate is open. |
 | `WQC_P2P_LISTEN_PORT` | no | `4002` | TCP/QUIC listen port for libp2p. |
+| `WQC_HTTP_HOST` | no | `0.0.0.0` | Admin API bind address (an IP address). wqc-miner passes `127.0.0.1`. |
 | `WQC_HTTP_PORT` | no | `8080` | Admin API bind port. |
 | `WQC_DATABASE_URL` | no | `sqlite:wqc-node.db` | SQLite path (`sqlite:` prefix optional). |
 | `WQC_RESULT_RETRY_INTERVAL_SECS` | no | `5` | Background interval for retrying undelivered P2P results. |
