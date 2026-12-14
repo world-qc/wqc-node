@@ -79,6 +79,10 @@ pub struct NodeConfig {
     pub p2p_listen_port: u16,
     /// libp2p idle connection timeout in seconds (`WQC_P2P_IDLE_TIMEOUT_SECS`, default 60).
     pub p2p_idle_timeout_secs: u64,
+    /// Address the admin HTTP API (`/status`, `/metrics`, `/health`) binds
+    /// (`WQC_HTTP_HOST`, every interface by default, for probes and scrapes
+    /// by host address; wqc-miner passes 127.0.0.1).
+    pub http_host: std::net::IpAddr,
     pub http_port: u16,
     pub database_url: String,
     pub stake_amount: BigInt,
@@ -244,6 +248,8 @@ impl NodeConfig {
             .parse()
             .context("WQC_P2P_IDLE_TIMEOUT_SECS must be a valid positive integer")?;
 
+        let http_host = parse_http_host(env::var("WQC_HTTP_HOST").ok().as_deref())?;
+
         let http_port = env::var("WQC_HTTP_PORT")
             .unwrap_or_else(|_| "8080".to_string())
             .parse()
@@ -320,6 +326,7 @@ impl NodeConfig {
             bootstrap_peers: Vec::new(),
             p2p_listen_port,
             p2p_idle_timeout_secs,
+            http_host,
             http_port,
             database_url,
             stake_amount,
@@ -435,6 +442,16 @@ impl NodeConfig {
 }
 
 /// `None` = env unset/empty → host−reserve. `Some` = explicit GiB request.
+/// `WQC_HTTP_HOST`: an IP address; unset or empty means every interface.
+fn parse_http_host(raw: Option<&str>) -> anyhow::Result<std::net::IpAddr> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+        Some(h) => h
+            .parse()
+            .with_context(|| format!("WQC_HTTP_HOST {h:?} must be an IP address")),
+    }
+}
+
 fn parse_requested_memory_gib() -> anyhow::Result<Option<f64>> {
     match env::var("WQC_MAX_MEMORY_GB") {
         Err(_) => Ok(None),
@@ -473,5 +490,28 @@ mod challenger_tests {
             Some("http://orch:9001")
         );
         assert_eq!(super::url_origin("orch:9001"), None);
+    }
+}
+
+#[cfg(test)]
+mod http_host_tests {
+    use super::parse_http_host;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn the_admin_http_host_defaults_to_every_interface_and_takes_loopback() {
+        assert_eq!(
+            parse_http_host(None).unwrap(),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(
+            parse_http_host(Some("")).unwrap(),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(
+            parse_http_host(Some("127.0.0.1")).unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert!(parse_http_host(Some("localhost")).is_err());
     }
 }

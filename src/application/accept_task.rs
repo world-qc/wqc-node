@@ -378,6 +378,7 @@ mod tests {
             bootstrap_peers: vec![],
             p2p_listen_port: 0,
             p2p_idle_timeout_secs: 60,
+            http_host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             http_port: 0,
             database_url: String::new(),
             stake_amount: num_bigint::BigInt::from(0),
