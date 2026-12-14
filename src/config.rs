@@ -179,6 +179,11 @@ fn url_origin(url: &str) -> Option<String> {
 }
 
 impl NodeConfig {
+    /// Where the admin HTTP API listens: `WQC_HTTP_HOST` and `WQC_HTTP_PORT`.
+    pub fn http_bind_addr(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(self.http_host, self.http_port)
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
         let core_url =
             env::var("WQC_CORE_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());

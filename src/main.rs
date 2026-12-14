@@ -125,7 +125,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .with_state(shared_state);
 
-    let bind_addr = std::net::SocketAddr::new(config.http_host, config.http_port);
+    let bind_addr = config.http_bind_addr();
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!("wqc-node HTTP admin API listening on {}", bind_addr);
     axum::serve(listener, app).await?;
@@ -236,22 +236,16 @@ fn print_startup_banner(
     println!("  {} {}", "➜".bright_yellow(), "HTTP admin API:".bold());
     println!(
         "    {}",
-        format!(
-            "http://{}",
-            std::net::SocketAddr::new(config.http_host, config.http_port)
-        )
-        .underline()
-        .bright_cyan()
+        format!("http://{}", config.http_bind_addr())
+            .underline()
+            .bright_cyan()
     );
     println!("  {} {}", "➜".bright_yellow(), "Prometheus metrics:".bold());
     println!(
         "    {}",
-        format!(
-            "http://{}/metrics",
-            std::net::SocketAddr::new(config.http_host, config.http_port)
-        )
-        .underline()
-        .bright_cyan()
+        format!("http://{}/metrics", config.http_bind_addr())
+            .underline()
+            .bright_cyan()
     );
     println!(
         "  {} {}",

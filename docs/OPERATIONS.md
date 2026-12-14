@@ -19,7 +19,7 @@ Before starting a node, confirm all of the following:
 
 | Process | Default port | Role |
 | :--- | :--- | :--- |
-| `wqc-node` libp2p | `4002` (`WQC_P2P_LISTEN_PORT`) | Swarm traffic (TCP + QUIC). At most 64 inbound connections established, 16 in their handshake and 4 per peer; the node dials the orchestrator itself, so that connection is not counted |
+| `wqc-node` libp2p | `4002` (`WQC_P2P_LISTEN_PORT`) | Swarm traffic (TCP + QUIC). At most 64 inbound connections established, 16 in their handshake and 4 per peer; the node dials the orchestrator itself, so that connection is not counted. Strangers who fill the 64 also keep honest gossip peers out, but not the orchestrator |
 | `wqc-node` HTTP | `8080` (`WQC_HTTP_PORT`) | Admin: `/health`, `/status`, **`/metrics`** |
 | `wqc-core` | `3000` or unix socket | Circuit simulation + STARK proving |
 | `wqc-orchestrator` libp2p | `4001` | Bootstrap peer for nodes |

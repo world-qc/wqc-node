@@ -349,6 +349,19 @@ mod tests {
         }
     }
 
+    // The admin API binds the configured host, not every interface: the
+    // miner passes the loopback.
+    #[test]
+    fn the_admin_api_binds_the_configured_host() {
+        let mut config = test_config();
+        config.http_host = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        config.http_port = 18080;
+        assert_eq!(
+            config.http_bind_addr(),
+            "127.0.0.1:18080".parse::<std::net::SocketAddr>().unwrap()
+        );
+    }
+
     fn test_config() -> crate::config::NodeConfig {
         crate::config::NodeConfig {
             peer_id: "node-a".to_string(),

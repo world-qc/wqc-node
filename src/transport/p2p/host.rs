@@ -500,7 +500,10 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Seen {
         In,
+        /// Denied by a connection cap.
         Denied,
+        /// Failed otherwise, such as a handshake that timed out.
+        Failed,
         Out,
     }
 
@@ -537,11 +540,14 @@ mod tests {
             .unwrap()
     }
 
-    /// Strangers can fill the node's inbound connections only up to the cap;
-    /// past it they are denied, and the node still dials out, as it does to
-    /// the orchestrator's proxy.
-    #[tokio::test]
-    async fn caps_inbound_connections_and_still_dials_out() {
+    /// Starts the node's own swarm on the loopback: its peer id and address,
+    /// what it sees, and a way to make it dial.
+    async fn spawn_node() -> (
+        PeerId,
+        Multiaddr,
+        mpsc::UnboundedReceiver<Seen>,
+        mpsc::UnboundedSender<Multiaddr>,
+    ) {
         let (mut node, _accepted) = node_swarm(
             libp2p::identity::Keypair::generate_ed25519(),
             PeerId::random(),
@@ -550,7 +556,7 @@ mod tests {
         .unwrap();
         let node_id = *node.local_peer_id();
         let addr = listen(&mut node).await;
-        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        let (seen_tx, seen) = mpsc::unbounded_channel();
         let (dial_tx, mut dial) = mpsc::unbounded_channel::<Multiaddr>();
         tokio::spawn(async move {
             loop {
@@ -560,7 +566,11 @@ mod tests {
                         let s = match event {
                             SwarmEvent::ConnectionEstablished { endpoint, .. } if endpoint.is_dialer() => Seen::Out,
                             SwarmEvent::ConnectionEstablished { .. } => Seen::In,
-                            SwarmEvent::IncomingConnectionError { .. } => Seen::Denied,
+                            SwarmEvent::IncomingConnectionError {
+                                error: libp2p::swarm::ListenError::Denied { .. },
+                                ..
+                            } => Seen::Denied,
+                            SwarmEvent::IncomingConnectionError { .. } => Seen::Failed,
                             _ => continue,
                         };
                         let _ = seen_tx.send(s);
@@ -568,6 +578,69 @@ mod tests {
                 }
             }
         });
+        (node_id, addr, seen, dial_tx)
+    }
+
+    /// Strangers can fill the node's inbound connections only up to the cap;
+    /// past it they are denied, and the node still dials out, as it does to
+    /// the orchestrator's proxy.
+    /// Connections still in their handshake are capped too: a stranger that
+    /// opens TCP connections and never speaks holds 16 at most.
+    #[tokio::test]
+    async fn caps_inbound_connections_in_their_handshake() {
+        let (_, addr, mut seen, _dial) = spawn_node().await;
+        let port = addr
+            .iter()
+            .find_map(|p| match p {
+                libp2p::multiaddr::Protocol::Tcp(port) => Some(port),
+                _ => None,
+            })
+            .unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_PENDING_INBOUND_CONNECTIONS {
+            held.push(
+                tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap(),
+            );
+        }
+        held.push(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(next(&mut seen).await, Seen::Denied);
+    }
+
+    /// One peer gets 4 connections to the node; its fifth is denied.
+    #[tokio::test]
+    async fn caps_connections_per_peer() {
+        let (node_id, addr, mut seen, _dial) = spawn_node().await;
+        let mut stranger = test_swarm(libp2p_stream::Behaviour::new());
+        for _ in 0..=MAX_CONNECTIONS_PER_PEER {
+            stranger
+                .dial(addr.clone().with_p2p(node_id).unwrap())
+                .unwrap();
+        }
+        tokio::spawn(async move {
+            loop {
+                stranger.select_next_some().await;
+            }
+        });
+        let mut got = Vec::new();
+        for _ in 0..=MAX_CONNECTIONS_PER_PEER {
+            got.push(next(&mut seen).await);
+        }
+        got.sort_by_key(|s| matches!(s, Seen::Denied));
+        let mut want: Vec<Seen> = (0..MAX_CONNECTIONS_PER_PEER).map(|_| Seen::In).collect();
+        want.push(Seen::Denied);
+        assert_eq!(got, want);
+    }
+
+    #[tokio::test]
+    async fn caps_inbound_connections_and_still_dials_out() {
+        let (node_id, addr, mut seen, dial_tx) = spawn_node().await;
+
         for i in 0..=MAX_INBOUND_CONNECTIONS {
             let mut stranger = test_swarm(libp2p_stream::Behaviour::new());
             stranger
