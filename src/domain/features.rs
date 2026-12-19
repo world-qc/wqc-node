@@ -25,7 +25,7 @@ pub const FEATURE_SV_STATE_OUTPUTS: u32 = 1 << 7;
 /// core reports `sv_segments`.
 pub const FEATURE_SV_SEGMENTS: u32 = 1 << 8;
 /// This node also proves v2 leaves of 17 to 20 qubits (ancillas included), budgeting their
-/// basis states (`wqc_sv_stark::leaf::effective_rows`) against its `sv_max_rows`. Set with
+/// basis states (`wqc_sv_stark::leaf::sampling_effective_rows`) against its `sv_max_rows`. Set with
 /// [`FEATURE_SV_STARK_V2`] when core reports `sv_max_qubits` of 20 or more.
 pub const FEATURE_SV_WIDE_LEAVES: u32 = 1 << 9;
 /// This node signs its capacity fields (`max_mps_qubits`, `sv_max_rows`, `max_bond_dim`) in
