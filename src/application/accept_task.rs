@@ -72,11 +72,13 @@ pub fn compact_qubit_limit(output_mode: &str, max_qubits: usize, max_mps_qubits:
 
 /// A v2 leaf larger than this node advertised would run out of memory or time, and the node
 /// would be slashed for it; refuse it instead (docs `p2p-protocols.md` §5). The node budgets
-/// the leaf's effective rows (`wqc_sv_stark::leaf::effective_rows`), which count its basis
-/// states above 16 qubits; such a leaf also needs bit 9 (`wide`).
+/// the leaf's effective rows (`wqc_sv_stark::leaf::sampling_effective_rows`), which count its
+/// basis states above 16 qubits and, for a sampling leaf (`shots` > 0), its Born tables; a
+/// leaf over 16 qubits also needs bit 9 (`wide`).
 fn check_sv_leaf_rows(
     rows: u64,
     leaf_qubits: usize,
+    shots: u64,
     sv_max_rows: u64,
     wide: bool,
 ) -> Result<(), AcceptTaskError> {
@@ -85,10 +87,16 @@ fn check_sv_leaf_rows(
             "v2 leaf on {leaf_qubits} qubits, but this node proves at most 16"
         )));
     }
-    let effective = wqc_sv_stark::leaf::effective_rows(leaf_qubits, rows as usize);
+    let Ok(shots32) = u32::try_from(shots) else {
+        return Err(AcceptTaskError::Validation(format!(
+            "v2 leaf of {shots} shots exceeds the 2^32 - 1 shots a v2 leaf can sample"
+        )));
+    };
+    let effective =
+        wqc_sv_stark::leaf::sampling_effective_rows(leaf_qubits, rows as usize, shots32);
     if effective > sv_max_rows {
         return Err(AcceptTaskError::Validation(format!(
-            "v2 leaf of {rows} gate rows on {leaf_qubits} qubits ({effective} effective) exceeds this node's sv_max_rows {sv_max_rows}"
+            "v2 leaf of {rows} gate rows on {leaf_qubits} qubits with {shots} shots ({effective} effective) exceeds this node's sv_max_rows {sv_max_rows}"
         )));
     }
     Ok(())
@@ -148,7 +156,19 @@ pub async fn accept_compute_task(
 
     if let Some(rows) = request.sv_leaf_rows {
         let qubits = sv_leaf_qubits(&request.circuit, request.qubit_count);
-        check_sv_leaf_rows(rows, qubits, state.config.sv_max_rows, state.config.sv_wide)?;
+        // Only a sample_counts leaf samples; other modes carry no shots to a v2 leaf.
+        let shots = if request.output_mode == "sample_counts" {
+            request.shots.unwrap_or(0)
+        } else {
+            0
+        };
+        check_sv_leaf_rows(
+            rows,
+            qubits,
+            shots,
+            state.config.sv_max_rows,
+            state.config.sv_wide,
+        )?;
     }
     check_sv_segment(
         request.sv_segment.is_some(),
@@ -300,16 +320,30 @@ mod tests {
 
     #[test]
     fn refuses_v2_leaves_over_sv_max_rows() {
-        assert!(check_sv_leaf_rows(1 << 18, 8, 1 << 18, false).is_ok());
-        assert!(check_sv_leaf_rows((1 << 18) + 1, 8, 1 << 18, false).is_err());
+        assert!(check_sv_leaf_rows(1 << 18, 8, 0, 1 << 18, false).is_ok());
+        assert!(check_sv_leaf_rows((1 << 18) + 1, 8, 0, 1 << 18, false).is_err());
         // Above 16 qubits: bit 9, and the states count: 2^16 rows on 17 qubits are 2^18.
-        assert!(check_sv_leaf_rows(1 << 16, 17, 1 << 18, false).is_err());
-        assert!(check_sv_leaf_rows(1 << 16, 17, 1 << 18, true).is_ok());
-        assert!(check_sv_leaf_rows(1 << 16, 17, (1 << 18) - 1, true).is_err());
+        assert!(check_sv_leaf_rows(1 << 16, 17, 0, 1 << 18, false).is_err());
+        assert!(check_sv_leaf_rows(1 << 16, 17, 0, 1 << 18, true).is_ok());
+        assert!(check_sv_leaf_rows(1 << 16, 17, 0, (1 << 18) - 1, true).is_err());
         assert!(
-            check_sv_leaf_rows(1, 8, 0, false).is_err(),
+            check_sv_leaf_rows(1, 8, 0, 0, false).is_err(),
             "a node without v2 refuses every leaf"
         );
+    }
+
+    /// A sampling leaf's Born tables count too: 2^17 rows on 16 qubits with 2^16 shots took
+    /// 2.64 GiB, past a testnet miner's 2.25 GiB core, whose sv_max_rows is 354,942.
+    #[test]
+    fn refuses_sampling_leaves_whose_shots_overflow_sv_max_rows() {
+        const TESTNET: u64 = 354_942;
+        assert!(check_sv_leaf_rows(1 << 17, 16, 0, TESTNET, false).is_ok());
+        assert!(check_sv_leaf_rows(1 << 17, 16, 1024, TESTNET, false).is_ok());
+        assert!(check_sv_leaf_rows(1 << 17, 16, 1 << 16, TESTNET, false).is_err());
+        // 327,680 rows fit unitary, not with the states a sampling leaf adds.
+        assert!(check_sv_leaf_rows(327_680, 16, 0, TESTNET, false).is_ok());
+        assert!(check_sv_leaf_rows(327_680, 16, 64, TESTNET, false).is_err());
+        assert!(check_sv_leaf_rows(1, 2, u64::from(u32::MAX) + 1, u64::MAX, false).is_err());
     }
 
     #[test]

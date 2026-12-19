@@ -7700,7 +7700,7 @@ dependencies = [
 [[package]]
 name = "wqc-sv-stark"
 version = "0.1.0"
-source = "git+https://github.com/world-qc/wqc-stark-engine.git?branch=main#4367dbb0b5b1be10a1a6caa6f784a68fd19ade19"
+source = "git+https://github.com/world-qc/wqc-stark-engine.git?branch=main#a580c910f8d83903c709647d7263d12daaac3b95"
 dependencies = [
  "base64 0.22.1",
  "libm",
