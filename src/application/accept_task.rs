@@ -89,7 +89,7 @@ fn check_sv_leaf_rows(
     }
     let Ok(shots32) = u32::try_from(shots) else {
         return Err(AcceptTaskError::Validation(format!(
-            "v2 leaf of {shots} shots"
+            "v2 leaf of {shots} shots exceeds the 2^32 - 1 shots a v2 leaf can sample"
         )));
     };
     let effective =
