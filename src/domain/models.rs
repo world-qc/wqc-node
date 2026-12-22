@@ -276,6 +276,9 @@ pub struct NodeStatus {
 pub struct CoreSystemInfo {
     pub system_memory_used_kb: u64,
     pub system_memory_total_kb: u64,
+    /// The core's own resident memory (bytes); `None` from an older core.
+    #[serde(default)]
+    pub process_memory_bytes: Option<u64>,
     pub cpu_usage_percent: f32,
     #[serde(default)]
     pub tn_backend_requested: String,

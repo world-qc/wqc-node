@@ -64,7 +64,7 @@ async fn process_task(state: Arc<AppState>, result_sink: Arc<dyn ResultSink>, ta
         Some(timeout) => match crate::application::accept_task::check_free_memory(
             &task.request,
             &state.config,
-            crate::memory_budget::host_available_memory_bytes(),
+            state.read_free_memory().await,
         ) {
             Ok(()) => execute_compute(&state.core_client, &task.request, timeout).await,
             // Memory taken since the bid: report it failed (no slash) rather than swap.

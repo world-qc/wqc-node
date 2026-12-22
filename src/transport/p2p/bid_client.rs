@@ -37,9 +37,7 @@ impl BidClient {
         // Bid what the host's free memory leaves, not only what is configured (docs
         // `p2p-protocols.md` §5).
         let configured = self.config.ram_budget_bytes();
-        let budget = self
-            .state
-            .bid_ram_budget(crate::memory_budget::host_available_memory_bytes);
+        let budget = self.state.bid_ram_budget().await;
         let config = self.config.with_ram_budget(budget);
         if budget < configured {
             tracing::info!(

@@ -132,21 +132,24 @@ pub(crate) fn check_capacity(
     Ok(())
 }
 
-/// Whether `request` fits what the host's free memory (`available_bytes`) leaves when the
+/// Whether `request` fits what the host's free memory and the core's own (`free`) leave when the
 /// worker starts it (docs `p2p-protocols.md` §5). Memory taken since the bid would leave the
 /// node swapping or killed and then slashed for the timeout; a sub-task reported failed is
 /// dispatched again without a slash.
 pub(crate) fn check_free_memory(
     request: &ComputeRequest,
     config: &crate::config::NodeConfig,
-    available_bytes: u64,
+    free: Option<crate::memory_budget::FreeMemory>,
 ) -> Result<(), AcceptTaskError> {
-    let budget = crate::memory_budget::live_ram_budget(config.ram_budget_bytes(), available_bytes);
+    let budget = crate::memory_budget::live_ram_budget(config.ram_budget_bytes(), free);
     check_capacity(request, &config.with_ram_budget(budget)).map_err(|e| {
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let (available, core) = free.map_or((0, 0), |f| (f.available_bytes, f.core_bytes));
         AcceptTaskError::Validation(format!(
-            "not enough free memory to start ({:.2} GiB free, {:.2} GiB usable): {e}",
-            available_bytes as f64 / (1u64 << 30) as f64,
-            budget as f64 / (1u64 << 30) as f64,
+            "not enough free memory to start ({:.2} GiB free, core {:.2} GiB, {:.2} GiB usable): {e}",
+            gib(available),
+            gib(core),
+            gib(budget),
         ))
     })
 }
@@ -411,20 +414,32 @@ mod tests {
     #[test]
     fn a_bid_reads_free_memory_only_when_idle() {
         const GIB: u64 = 1 << 30;
+        let free = |available_bytes| {
+            Some(crate::memory_budget::FreeMemory {
+                available_bytes,
+                core_bytes: GIB / 2,
+            })
+        };
         let (state, _sink, _rx) = idle_state();
         assert_eq!(state.config.ram_budget_bytes(), 16 * GIB);
-        assert_eq!(state.bid_ram_budget(|| 10 * GIB), 9 * GIB);
+        assert_eq!(state.bid_ram_budget_from(free(9 * GIB)), 9 * GIB);
         state
             .pending_tasks
             .store(1, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(
-            state.bid_ram_budget(|| panic!("read free memory while busy")),
-            9 * GIB
-        );
+        assert_eq!(state.bid_ram_budget_from(free(GIB)), 9 * GIB);
         state
             .pending_tasks
             .store(0, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(state.bid_ram_budget(|| 100 * GIB), 16 * GIB);
+        assert_eq!(state.bid_ram_budget_from(free(100 * GIB)), 16 * GIB);
+        // An older core reports no memory: the configured budget.
+        assert_eq!(state.bid_ram_budget_from(None), 16 * GIB);
+    }
+
+    #[tokio::test]
+    async fn a_core_that_cannot_be_read_leaves_the_configured_budget() {
+        let (state, _sink, _rx) = idle_state();
+        assert_eq!(state.read_free_memory().await, None);
+        assert_eq!(state.bid_ram_budget().await, 16 << 30);
     }
 
     // The admin API binds the configured host, not every interface: the
@@ -531,14 +546,21 @@ mod tests {
         request.output_mode = "sample_counts".to_string();
         request.qubit_count = 28;
         check_capacity(&request, &config).expect("fits the configured budget");
+        let free = |available_bytes| {
+            Some(crate::memory_budget::FreeMemory {
+                available_bytes,
+                core_bytes: GIB / 2,
+            })
+        };
         // Free memory unknown, or plenty: it starts.
-        check_free_memory(&request, &config, 0).expect("not read");
-        check_free_memory(&request, &config, 20 * GIB).expect("plenty free");
-        // 3 GiB free leaves 2 GiB: 27 qubits dense, not 28.
-        let err = check_free_memory(&request, &config, 3 * GIB).unwrap_err();
+        check_free_memory(&request, &config, None).expect("not read");
+        check_free_memory(&request, &config, free(20 * GIB)).expect("plenty free");
+        // 2 GiB free and the core's 0.5 GiB leave 2 GiB: 27 qubits dense, not 28.
+        let err = check_free_memory(&request, &config, free(2 * GIB)).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("not enough free memory to start (3.00 GiB free, 2.00 GiB usable)"),
+            err.to_string().contains(
+                "not enough free memory to start (2.00 GiB free, core 0.50 GiB, 2.00 GiB usable)"
+            ),
             "{err}"
         );
     }

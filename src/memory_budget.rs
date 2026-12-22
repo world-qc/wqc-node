@@ -37,18 +37,34 @@ impl MemoryCapSource {
 }
 
 /// Free memory a bid leaves to the rest of the host on top of what it takes
-/// (docs `p2p-protocols.md` §5): other programs may grow while the node waits
-/// for the dispatch.
-pub const LIVE_MEMORY_MARGIN_BYTES: u64 = GIB_U64;
+/// (docs `p2p-protocols.md` §5): other programs may grow while the node waits for the
+/// dispatch. The configured budget already leaves the host its reserve (1 or 2 GiB), so
+/// this margin is smaller.
+pub const LIVE_MEMORY_MARGIN_BYTES: u64 = GIB_U64 / 2;
 
-/// The budget a bid or a start may use: the configured budget, but no more
-/// than the host's free memory less [`LIVE_MEMORY_MARGIN_BYTES`]. A host that
-/// reports no free memory (0) is not read: the configured budget stands.
-pub fn live_ram_budget(configured_bytes: u64, available_bytes: u64) -> u64 {
-    if available_bytes == 0 {
-        return configured_bytes;
+/// What a bid reads of the host's memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreeMemory {
+    /// The host's free memory ([`host_available_memory_bytes`]).
+    pub available_bytes: u64,
+    /// The core's own resident memory (`process_memory_bytes` in `/sysinfo`): a sub-task
+    /// runs in that process, so it counts as free to it.
+    pub core_bytes: u64,
+}
+
+/// The budget a bid or a start may use: the configured budget, but no more than the host's
+/// free memory plus the core's own, less [`LIVE_MEMORY_MARGIN_BYTES`]. Without a reading
+/// (`None`: a core that does not report its memory, or a host that reports no free memory)
+/// the configured budget stands.
+pub fn live_ram_budget(configured_bytes: u64, free: Option<FreeMemory>) -> u64 {
+    match free {
+        Some(f) if f.available_bytes > 0 => configured_bytes.min(
+            f.available_bytes
+                .saturating_add(f.core_bytes)
+                .saturating_sub(LIVE_MEMORY_MARGIN_BYTES),
+        ),
+        _ => configured_bytes,
     }
-    configured_bytes.min(available_bytes.saturating_sub(LIVE_MEMORY_MARGIN_BYTES))
 }
 
 /// The host's free memory now (bytes), what it can give without pushing other programs
@@ -248,14 +264,28 @@ mod tests {
     #[test]
     fn free_memory_caps_the_configured_budget() {
         let g = GIB_U64;
-        // 10 GiB free leaves 9 GiB to a 16 GiB budget.
-        assert_eq!(live_ram_budget(16 * g, 10 * g), 9 * g);
+        let free = |available_bytes, core_bytes| {
+            Some(FreeMemory {
+                available_bytes,
+                core_bytes,
+            })
+        };
+        // 10 GiB free and the core's 0.5 GiB leave 10 GiB to a 16 GiB budget.
+        assert_eq!(live_ram_budget(16 * g, free(10 * g, g / 2)), 10 * g);
         // More free than the budget: the budget stands.
-        assert_eq!(live_ram_budget(16 * g, 30 * g), 16 * g);
+        assert_eq!(live_ram_budget(16 * g, free(30 * g, 0)), 16 * g);
+        // A 4 GB GKE node (2026-12-22): 2.62 GiB free and the core's 0.3 GiB cover
+        // the configured 2.25 GiB.
+        let mib = 1 << 20;
+        assert_eq!(
+            live_ram_budget(2304 * mib, free(2683 * mib, 300 * mib)),
+            2304 * mib
+        );
         // Less free than the margin: nothing.
-        assert_eq!(live_ram_budget(16 * g, g / 2), 0);
-        // A host that reports nothing is not read.
-        assert_eq!(live_ram_budget(16 * g, 0), 16 * g);
+        assert_eq!(live_ram_budget(16 * g, free(g / 4, 0)), 0);
+        // No reading: the budget stands.
+        assert_eq!(live_ram_budget(16 * g, free(0, g)), 16 * g);
+        assert_eq!(live_ram_budget(16 * g, None), 16 * g);
     }
 
     #[test]
