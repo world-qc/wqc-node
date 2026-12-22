@@ -56,5 +56,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      # Release, as wqc-miner builds it: the debug test binary fails to link
+      # on MSVC (LNK2019 on std generics).
       - name: cargo test
-        run: cargo test --locked
+        run: cargo test --release --locked
