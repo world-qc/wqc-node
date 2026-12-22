@@ -38,3 +38,23 @@ jobs:
 
       - name: cargo test
         run: cargo test --locked --verbose
+
+  windows:
+    # wqc-miner ships this node on Windows; free memory is read there through
+    # sysinfo (GlobalMemoryStatusEx), not the macOS or Linux paths.
+    name: Test (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo test
+        run: cargo test --locked
