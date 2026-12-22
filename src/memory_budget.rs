@@ -36,6 +36,116 @@ impl MemoryCapSource {
     }
 }
 
+/// Free memory a bid leaves to the rest of the host on top of what it takes
+/// (docs `p2p-protocols.md` §5): other programs may grow while the node waits for the
+/// dispatch. The configured budget already leaves the host its reserve (1 or 2 GiB), so
+/// this margin is smaller.
+pub const LIVE_MEMORY_MARGIN_BYTES: u64 = GIB_U64 / 2;
+
+/// What a bid reads of the host's memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreeMemory {
+    /// The host's free memory ([`host_available_memory_bytes`]).
+    pub available_bytes: u64,
+    /// The core's own resident memory (`process_memory_bytes` in `/sysinfo`): a sub-task
+    /// runs in that process, so it counts as free to it.
+    pub core_bytes: u64,
+}
+
+/// The budget a bid or a start may use: the configured budget, but no more than the host's
+/// free memory plus the core's own, less [`LIVE_MEMORY_MARGIN_BYTES`]. Without a reading
+/// (`None`: a core that does not report its memory, or a host that reports no free memory)
+/// the configured budget stands.
+pub fn live_ram_budget(configured_bytes: u64, free: Option<FreeMemory>) -> u64 {
+    match free {
+        Some(f) if f.available_bytes > 0 => configured_bytes.min(
+            f.available_bytes
+                .saturating_add(f.core_bytes)
+                .saturating_sub(LIVE_MEMORY_MARGIN_BYTES),
+        ),
+        _ => configured_bytes,
+    }
+}
+
+/// The host's free memory now (bytes), what it can give without pushing other programs
+/// out: on Linux `MemAvailable`; on macOS [`macos_available_bytes`]. 0 when unknown.
+pub fn host_available_memory_bytes() -> u64 {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    #[cfg(target_os = "macos")]
+    if let Some(pages) = macos::vm_pages() {
+        return macos_available_bytes(sys.total_memory(), pages);
+    }
+    sys.available_memory()
+}
+
+/// Page counts of the macOS VM statistics (`host_statistics64`, as `vm_stat` prints them).
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct VmPages {
+    pub page_bytes: u64,
+    /// Anonymous pages (`internal_page_count`).
+    pub internal: u64,
+    pub purgeable: u64,
+    pub wired: u64,
+    /// Pages the compressor occupies (`compressor_page_count`).
+    pub compressor: u64,
+}
+
+/// What macOS can give without compressing or swapping other programs: total memory less
+/// what Activity Monitor counts as used, app memory (anonymous less purgeable pages), wired
+/// memory and the compressor's pages. File cache and free pages count as available.
+/// sysinfo 0.30 takes free + inactive + purgeable less the compressor's pages instead, which
+/// is 0 on a host whose compressor holds more than its inactive pages.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn macos_available_bytes(total_bytes: u64, p: VmPages) -> u64 {
+    let used = p
+        .internal
+        .saturating_sub(p.purgeable)
+        .saturating_add(p.wired)
+        .saturating_add(p.compressor)
+        .saturating_mul(p.page_bytes);
+    total_bytes.saturating_sub(used)
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::VmPages;
+
+    /// The host port, taken once: each `mach_host_self` adds a send right.
+    fn host_port() -> libc::mach_port_t {
+        static PORT: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+        // SAFETY: `mach_host_self` takes no arguments and returns the host's name port.
+        #[allow(deprecated)]
+        *PORT.get_or_init(|| unsafe { libc::mach_host_self() })
+    }
+
+    pub fn vm_pages() -> Option<VmPages> {
+        // SAFETY: `host_statistics64` writes at most `count` integers into `stat`, which is
+        // `HOST_VM_INFO64_COUNT` integers long; `vm_page_size` is set once at startup.
+        unsafe {
+            let mut stat: libc::vm_statistics64 = std::mem::zeroed();
+            let mut count = libc::HOST_VM_INFO64_COUNT;
+            let rc = libc::host_statistics64(
+                host_port(),
+                libc::HOST_VM_INFO64,
+                &mut stat as *mut libc::vm_statistics64 as *mut libc::integer_t,
+                &mut count,
+            );
+            if rc != libc::KERN_SUCCESS {
+                return None;
+            }
+            Some(VmPages {
+                page_bytes: libc::vm_page_size as u64,
+                internal: u64::from(stat.internal_page_count),
+                purgeable: u64::from(stat.purgeable_count),
+                wired: u64::from(stat.wire_count),
+                compressor: u64::from(stat.compressor_page_count),
+            })
+        }
+    }
+}
+
 /// Headroom to leave on the host (GiB).
 pub fn host_memory_reserve_gib(total_gib: u64) -> u64 {
     if total_gib >= HOST_MEMORY_RESERVE_THRESHOLD_GIB {
@@ -134,6 +244,49 @@ pub fn resolve_max_qubits_with_optional_vram(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A 32 GiB Mac whose compressor holds 14 GiB (2026-12-22, `vm_stat`): sysinfo's
+    // free + inactive + purgeable − compressor is 0; Activity Monitor leaves 6.9 GiB.
+    #[test]
+    fn macos_free_memory_counts_the_file_cache() {
+        let pages = VmPages {
+            page_bytes: 16384,
+            internal: 528_202,
+            purgeable: 90,
+            wired: 180_739,
+            compressor: 935_855,
+        };
+        assert_eq!(macos_available_bytes(32 * GIB_U64, pages), 7_412_875_264);
+        // More used than the total (counts read apart): nothing, not an underflow.
+        assert_eq!(macos_available_bytes(GIB_U64, pages), 0);
+    }
+
+    #[test]
+    fn free_memory_caps_the_configured_budget() {
+        let g = GIB_U64;
+        let free = |available_bytes, core_bytes| {
+            Some(FreeMemory {
+                available_bytes,
+                core_bytes,
+            })
+        };
+        // 10 GiB free and the core's 0.5 GiB leave 10 GiB to a 16 GiB budget.
+        assert_eq!(live_ram_budget(16 * g, free(10 * g, g / 2)), 10 * g);
+        // More free than the budget: the budget stands.
+        assert_eq!(live_ram_budget(16 * g, free(30 * g, 0)), 16 * g);
+        // A 4 GB GKE node (2026-12-22): 2.62 GiB free and the core's 0.3 GiB cover
+        // the configured 2.25 GiB.
+        let mib = 1 << 20;
+        assert_eq!(
+            live_ram_budget(2304 * mib, free(2683 * mib, 300 * mib)),
+            2304 * mib
+        );
+        // Less free than the margin: nothing.
+        assert_eq!(live_ram_budget(16 * g, free(g / 4, 0)), 0);
+        // No reading: the budget stands.
+        assert_eq!(live_ram_budget(16 * g, free(0, g)), 16 * g);
+        assert_eq!(live_ram_budget(16 * g, None), 16 * g);
+    }
 
     #[test]
     fn mps_width_saturates_at_bid_field() {

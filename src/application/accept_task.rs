@@ -102,6 +102,58 @@ fn check_sv_leaf_rows(
     Ok(())
 }
 
+/// Whether `request` fits the capacity of `config`: its width, and a v2 leaf's effective rows.
+/// Acceptance checks it against what the node advertises; the worker checks it again against
+/// the free memory when it starts the sub-task.
+pub(crate) fn check_capacity(
+    request: &ComputeRequest,
+    config: &crate::config::NodeConfig,
+) -> Result<(), AcceptTaskError> {
+    let limit = compact_qubit_limit(
+        &request.output_mode,
+        config.max_qubits,
+        config.max_mps_qubits,
+    );
+    if request.qubit_count > limit {
+        return Err(AcceptTaskError::Validation(
+            "Requested qubit_count exceeds node limit".to_string(),
+        ));
+    }
+    if let Some(rows) = request.sv_leaf_rows {
+        let qubits = sv_leaf_qubits(&request.circuit, request.qubit_count);
+        // Only a sample_counts leaf samples; other modes carry no shots to a v2 leaf.
+        let shots = if request.output_mode == "sample_counts" {
+            request.shots.unwrap_or(0)
+        } else {
+            0
+        };
+        check_sv_leaf_rows(rows, qubits, shots, config.sv_max_rows, config.sv_wide)?;
+    }
+    Ok(())
+}
+
+/// Whether `request` fits what the host's free memory and the core's own (`free`) leave when the
+/// worker starts it (docs `p2p-protocols.md` §5). Memory taken since the bid would leave the
+/// node swapping or killed and then slashed for the timeout; a sub-task reported failed is
+/// dispatched again without a slash.
+pub(crate) fn check_free_memory(
+    request: &ComputeRequest,
+    config: &crate::config::NodeConfig,
+    free: Option<crate::memory_budget::FreeMemory>,
+) -> Result<(), AcceptTaskError> {
+    let budget = crate::memory_budget::live_ram_budget(config.ram_budget_bytes(), free);
+    check_capacity(request, &config.with_ram_budget(budget)).map_err(|e| {
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let (available, core) = free.map_or((0, 0), |f| (f.available_bytes, f.core_bytes));
+        AcceptTaskError::Validation(format!(
+            "not enough free memory to start ({:.2} GiB free, core {:.2} GiB, {:.2} GiB usable): {e}",
+            gib(available),
+            gib(core),
+            gib(budget),
+        ))
+    })
+}
+
 /// The qubits of the leaf the circuit becomes (`wqc_sv_stark::wire::parse_leaf`): the
 /// register plus one ancilla per RESET that needs one. A circuit the reader refuses counts as
 /// its register; core refuses it anyway.
@@ -143,33 +195,7 @@ pub async fn accept_compute_task(
     budget: Option<Budget>,
     dispatch_deadline_secs: Option<u32>,
 ) -> Result<(), AcceptTaskError> {
-    let limit = compact_qubit_limit(
-        &request.output_mode,
-        state.config.max_qubits,
-        state.config.max_mps_qubits,
-    );
-    if request.qubit_count > limit {
-        return Err(AcceptTaskError::Validation(
-            "Requested qubit_count exceeds node limit".to_string(),
-        ));
-    }
-
-    if let Some(rows) = request.sv_leaf_rows {
-        let qubits = sv_leaf_qubits(&request.circuit, request.qubit_count);
-        // Only a sample_counts leaf samples; other modes carry no shots to a v2 leaf.
-        let shots = if request.output_mode == "sample_counts" {
-            request.shots.unwrap_or(0)
-        } else {
-            0
-        };
-        check_sv_leaf_rows(
-            rows,
-            qubits,
-            shots,
-            state.config.sv_max_rows,
-            state.config.sv_wide,
-        )?;
-    }
+    check_capacity(&request, &state.config)?;
     check_sv_segment(
         request.sv_segment.is_some(),
         request.sv_leaf_rows,
@@ -383,6 +409,39 @@ mod tests {
         }
     }
 
+    // Free memory is read only while the node holds no sub-task; while one runs, the
+    // budget read when it was last idle stands.
+    #[test]
+    fn a_bid_reads_free_memory_only_when_idle() {
+        const GIB: u64 = 1 << 30;
+        let free = |available_bytes| {
+            Some(crate::memory_budget::FreeMemory {
+                available_bytes,
+                core_bytes: GIB / 2,
+            })
+        };
+        let (state, _sink, _rx) = idle_state();
+        assert_eq!(state.config.ram_budget_bytes(), 16 * GIB);
+        assert_eq!(state.bid_ram_budget_from(free(9 * GIB)), 9 * GIB);
+        state
+            .pending_tasks
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(state.bid_ram_budget_from(free(GIB)), 9 * GIB);
+        state
+            .pending_tasks
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(state.bid_ram_budget_from(free(100 * GIB)), 16 * GIB);
+        // An older core reports no memory: the configured budget.
+        assert_eq!(state.bid_ram_budget_from(None), 16 * GIB);
+    }
+
+    #[tokio::test]
+    async fn a_core_that_cannot_be_read_leaves_the_configured_budget() {
+        let (state, _sink, _rx) = idle_state();
+        assert_eq!(state.read_free_memory().await, None);
+        assert_eq!(state.bid_ram_budget().await, 16 << 30);
+    }
+
     // The admin API binds the configured host, not every interface: the
     // miner passes the loopback.
     #[test]
@@ -407,6 +466,8 @@ mod tests {
             host_total_memory_bytes: 32 * 1024 * 1024 * 1024,
             memory_cap_source: crate::memory_budget::MemoryCapSource::Ram,
             vram_budget_gib: None,
+            vram_budget_bytes: None,
+            sv_rates: None,
             compute_timeout_secs: 300,
             tn_rates: None,
             sv_max_rows: 0,
@@ -449,6 +510,7 @@ mod tests {
         let state = Arc::new(AppState {
             task_sender: tx,
             pending_tasks: std::sync::atomic::AtomicUsize::new(0),
+            idle_ram_budget: std::sync::atomic::AtomicU64::new(config.ram_budget_bytes()),
             core_client: Arc::new(crate::infra::core_client::WqcCoreClient::new(
                 "http://127.0.0.1:1",
                 std::time::Duration::from_secs(1),
@@ -473,6 +535,34 @@ mod tests {
         let mut request = sample_task(task_id).request;
         request.circuit[0].params = serde_json::json!(0);
         request
+    }
+
+    // The worker starts a sub-task only if it fits what free memory leaves now.
+    #[test]
+    fn a_sub_task_over_the_free_memory_is_not_started() {
+        const GIB: u64 = 1 << 30;
+        let config = test_config();
+        let mut request = valid_request("wide");
+        request.output_mode = "sample_counts".to_string();
+        request.qubit_count = 28;
+        check_capacity(&request, &config).expect("fits the configured budget");
+        let free = |available_bytes| {
+            Some(crate::memory_budget::FreeMemory {
+                available_bytes,
+                core_bytes: GIB / 2,
+            })
+        };
+        // Free memory unknown, or plenty: it starts.
+        check_free_memory(&request, &config, None).expect("not read");
+        check_free_memory(&request, &config, free(20 * GIB)).expect("plenty free");
+        // 2 GiB free and the core's 0.5 GiB leave 2 GiB: 27 qubits dense, not 28.
+        let err = check_free_memory(&request, &config, free(2 * GIB)).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "not enough free memory to start (2.00 GiB free, core 0.50 GiB, 2.00 GiB usable)"
+            ),
+            "{err}"
+        );
     }
 
     #[tokio::test]

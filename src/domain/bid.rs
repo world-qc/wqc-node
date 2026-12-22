@@ -296,6 +296,8 @@ mod tests {
             host_total_memory_bytes: 0,
             memory_cap_source: crate::memory_budget::MemoryCapSource::Ram,
             vram_budget_gib: None,
+            vram_budget_bytes: None,
+            sv_rates: None,
             compute_timeout_secs: 300,
             tn_rates: None,
             sv_max_rows: 0,
@@ -548,6 +550,72 @@ mod tests {
             config.apply_core_sysinfo(&info);
             assert_eq!(config.max_bond_dim, want, "core reports χ {reported}");
         }
+    }
+
+    /// A bid of the RAM budget free memory leaves advertises less, never more, and drops
+    /// the v2 bits when no leaf fits (docs `p2p-protocols.md` §5).
+    #[test]
+    fn free_memory_lowers_what_a_bid_advertises() {
+        const GIB: u64 = 1 << 30;
+        let mut config = test_config(28);
+        config.host_total_memory_bytes = 32 * GIB;
+        let info: crate::domain::models::CoreSystemInfo =
+            serde_json::from_value(serde_json::json!({
+                "system_memory_used_kb": 0,
+                "system_memory_total_kb": 0,
+                "cpu_usage_percent": 0.0,
+                "mps_max_bond_dim": 128,
+                "sv_seconds_per_row": 1e-5,
+                "sv_bytes_per_row": 4600,
+                "sv_base_bytes": 300_000_000u64,
+                "sv_dynamic": true,
+                "sv_state_outputs": true,
+                "sv_segments": true,
+                "sv_max_qubits": 20,
+            }))
+            .expect("sysinfo");
+        config.apply_core_sysinfo(&info);
+        assert_eq!(config.ram_budget_bytes(), 30 * GIB);
+        let full = (config.max_qubits, config.max_mps_qubits, config.sv_max_rows);
+        assert!(full.2 > 0 && config.sv_wide);
+
+        // A budget at or over the configured one changes nothing.
+        let same = config.with_ram_budget(64 * GIB);
+        assert_eq!(
+            (same.max_qubits, same.max_mps_qubits, same.sv_max_rows),
+            full
+        );
+
+        // 4 GiB free: smaller widths and leaves, the bits kept.
+        let small = config.with_ram_budget(4 * GIB);
+        assert!(small.max_qubits < full.0 && small.max_mps_qubits < full.1);
+        assert!(small.sv_max_rows > 0 && small.sv_max_rows < full.2);
+        assert!(small.sv_dynamic && small.sv_state_outputs && small.sv_segments && small.sv_wide);
+        let gates = vec!["H".to_string()];
+        assert_ne!(
+            bid_features(&gates, &small) & features::FEATURE_SV_STARK_V2,
+            0
+        );
+
+        // Nothing free: no leaf fits, so no v2 bit, and too narrow to bid at all.
+        let none = config.with_ram_budget(0);
+        assert_eq!(none.sv_max_rows, 0);
+        assert!(!(none.sv_dynamic || none.sv_state_outputs || none.sv_segments || none.sv_wide));
+        assert_eq!(
+            bid_features(&gates, &none) & features::FEATURE_SV_STARK_V2,
+            0
+        );
+        let announcement = TaskAnnouncement {
+            task_id: "t".to_string(),
+            global_qubit_count: 20,
+            required_features: FEATURE_STANDARD_GATES,
+            bid_difficulty: 0,
+            required_votes: 1,
+            nonce: 1,
+            deadline_secs: None,
+            work: None,
+        };
+        assert!(!should_bid_on(&announcement, &none, FEATURE_STANDARD_GATES));
     }
 
     #[test]

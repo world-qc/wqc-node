@@ -79,6 +79,7 @@ async fn main() -> anyhow::Result<()> {
     let shared_state = Arc::new(AppState {
         task_sender: tx.clone(),
         pending_tasks: AtomicUsize::new(pending_count),
+        idle_ram_budget: std::sync::atomic::AtomicU64::new(config.ram_budget_bytes()),
         core_client,
         http_client,
         config: config.clone(),

@@ -7677,6 +7677,7 @@ dependencies = [
  "futures",
  "hex",
  "hmac 0.12.1",
+ "libc",
  "libp2p",
  "libp2p-stream",
  "num-bigint 0.4.8",
