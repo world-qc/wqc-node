@@ -40,6 +40,12 @@ pub struct NodeConfig {
     pub memory_cap_source: MemoryCapSource,
     /// Adapter VRAM budget from core `/sysinfo` when WebGPU (GiB), if known.
     pub vram_budget_gib: Option<f64>,
+    /// The same, in bytes, as core reported it: [`NodeConfig::with_ram_budget`] intersects it
+    /// again.
+    pub vram_budget_bytes: Option<u64>,
+    /// Core's v2 proving rates from `/sysinfo`; `None` when it proves no v2 leaves.
+    /// [`NodeConfig::with_ram_budget`] derives `sv_max_rows` from them again.
+    pub sv_rates: Option<SvRates>,
     pub compute_timeout_secs: u64,
     /// Core's contraction rates from `/sysinfo`; `None` for an older core,
     /// and then the node does not bid on announced work.
@@ -313,6 +319,8 @@ impl NodeConfig {
             host_total_memory_bytes,
             memory_cap_source: MemoryCapSource::Ram,
             vram_budget_gib: None,
+            vram_budget_bytes: None,
+            sv_rates: None,
             compute_timeout_secs,
             tn_rates: None,
             sv_max_rows: 0,
@@ -343,6 +351,37 @@ impl NodeConfig {
         })
     }
 
+    /// The RAM budget the node is configured with: `WQC_MAX_MEMORY_GB`, at most the host
+    /// total less its reserve.
+    pub fn ram_budget_bytes(&self) -> u64 {
+        effective_memory_bytes(self.requested_memory_gib, self.host_total_memory_bytes)
+    }
+
+    /// This config with the capacity a RAM budget of `ram_bytes` gives, when that is below
+    /// the configured one (docs `p2p-protocols.md` §5): the dense and MPS widths and
+    /// `sv_max_rows`, and the v2 capability bits with it when no leaf fits. It never raises
+    /// a capacity, so what a bid of it advertises the node also accepts.
+    pub fn with_ram_budget(&self, ram_bytes: u64) -> NodeConfig {
+        let mut config = self.clone();
+        if ram_bytes >= self.ram_budget_bytes() {
+            return config;
+        }
+        let (max_qubits, max_mps_qubits, max_memory_gib, source) =
+            resolve_max_qubits_with_optional_vram(ram_bytes, self.vram_budget_bytes);
+        config.max_qubits = max_qubits.min(self.max_qubits);
+        config.max_mps_qubits = max_mps_qubits.min(self.max_mps_qubits);
+        config.max_memory_gib = max_memory_gib.min(self.max_memory_gib);
+        config.memory_cap_source = source;
+        config.sv_max_rows =
+            sv_max_rows(self.sv_rates, ram_bytes, self.compute_timeout_secs).min(self.sv_max_rows);
+        let proves = config.sv_max_rows > 0;
+        config.sv_dynamic &= proves;
+        config.sv_state_outputs &= proves;
+        config.sv_segments &= proves;
+        config.sv_wide &= proves;
+        config
+    }
+
     /// After core `/sysinfo`: if WebGPU is active, take `min(RAM, VRAM−reserve)` for bids.
     pub fn apply_core_sysinfo(&mut self, info: &CoreSystemInfo) {
         self.max_bond_dim = u32::try_from(info.mps_max_bond_dim).unwrap_or(u32::MAX);
@@ -365,6 +404,7 @@ impl NodeConfig {
             info.sv_bytes_per_row,
             info.sv_base_bytes,
         );
+        self.sv_rates = sv_rates;
         self.sv_max_rows = sv_max_rows(sv_rates, ram_bytes, self.compute_timeout_secs);
         self.sv_dynamic = self.sv_max_rows > 0 && info.sv_dynamic == Some(true);
         if self.sv_dynamic {
@@ -400,6 +440,7 @@ impl NodeConfig {
             None
         };
 
+        self.vram_budget_bytes = vram_raw;
         self.vram_budget_gib = vram_raw.map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
 
         let (max_qubits, max_mps_qubits, max_memory_gib, source) =

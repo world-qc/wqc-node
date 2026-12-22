@@ -119,6 +119,8 @@ mod tests {
             host_total_memory_bytes: 32 * 1024 * 1024 * 1024,
             memory_cap_source: crate::memory_budget::MemoryCapSource::Ram,
             vram_budget_gib: None,
+            vram_budget_bytes: None,
+            sv_rates: None,
             compute_timeout_secs: 300,
             tn_rates: None,
             sv_max_rows: 0,

@@ -34,8 +34,26 @@ impl BidClient {
         announcement: TaskAnnouncement,
         orchestrator_peer_id: PeerId,
     ) -> anyhow::Result<()> {
-        let supported_features = bid::bid_features(&self.state.supported_gates, &self.config);
-        if !bid::should_bid_on(&announcement, &self.config, supported_features) {
+        // Bid what the host's free memory leaves, not only what is configured (docs
+        // `p2p-protocols.md` §5).
+        let configured = self.config.ram_budget_bytes();
+        let budget = self
+            .state
+            .bid_ram_budget(crate::memory_budget::host_available_memory_bytes);
+        let config = self.config.with_ram_budget(budget);
+        if budget < configured {
+            tracing::info!(
+                "[P2P Bid] Free memory leaves {:.2} of {:.2} GiB for task_id={}: max_qubits = {}, max_mps_qubits = {}, sv_max_rows = {}",
+                budget as f64 / (1u64 << 30) as f64,
+                configured as f64 / (1u64 << 30) as f64,
+                announcement.task_id,
+                config.max_qubits,
+                config.max_mps_qubits,
+                config.sv_max_rows,
+            );
+        }
+        let supported_features = bid::bid_features(&self.state.supported_gates, &config);
+        if !bid::should_bid_on(&announcement, &config, supported_features) {
             tracing::debug!(
                 "[P2P Bid] Skipping task_id={} (capability/feature mismatch, supported_features=0x{:x})",
                 announcement.task_id,
@@ -44,13 +62,13 @@ impl BidClient {
             return Ok(());
         }
         // Bit 4 is set only with rates, so announced work always has them here.
-        if let (Some(work), Some(rates)) = (announcement.work, self.config.tn_rates) {
+        if let (Some(work), Some(rates)) = (announcement.work, config.tn_rates) {
             let policy = BudgetPolicy {
                 rates,
-                overhead_secs: self.config.work_overhead_secs,
-                margin: self.config.work_budget_margin,
-                own_timeout_secs: self.config.compute_timeout_secs,
-                unknown_secs: self.config.work_unknown_secs,
+                overhead_secs: config.work_overhead_secs,
+                margin: config.work_budget_margin,
+                own_timeout_secs: config.compute_timeout_secs,
+                unknown_secs: config.work_unknown_secs,
             };
             let deadline_secs = announcement.deadline_secs.unwrap_or(0);
             let decision = self.state.work.lock().expect("work ledger").decide(
@@ -79,7 +97,7 @@ impl BidClient {
         let metrics_summary = Some(crate::infra::metrics::snapshot_for_bid(&self.state));
         let signed_bid = bid::build_signed_bid(
             &announcement,
-            &self.config,
+            &config,
             current_load,
             supported_features,
             location,

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -17,6 +17,9 @@ use crate::infra::storage::Storage;
 pub struct AppState {
     pub task_sender: mpsc::Sender<ComputeTask>,
     pub pending_tasks: AtomicUsize,
+    /// The RAM budget free memory left the last time the node held no sub-task
+    /// ([`AppState::bid_ram_budget`]); the configured budget until then.
+    pub idle_ram_budget: AtomicU64,
     pub core_client: Arc<WqcCoreClient>,
     pub http_client: reqwest::Client,
     pub config: NodeConfig,
@@ -30,6 +33,23 @@ pub struct AppState {
     /// Where results go; set once at startup, before any task is accepted. A
     /// sub-task reported as failed at its deadline goes there too.
     pub result_sink: std::sync::OnceLock<Arc<dyn ResultSink>>,
+}
+
+impl AppState {
+    /// The RAM budget a bid advertises (docs `p2p-protocols.md` §5): the configured
+    /// budget, capped by the host's free memory less a margin
+    /// ([`crate::memory_budget::live_ram_budget`]). The free memory is read only while the
+    /// node holds no sub-task: while one runs, its own memory would count as taken, so the
+    /// budget read when the node was last idle stands.
+    pub fn bid_ram_budget(&self, available_bytes: impl FnOnce() -> u64) -> u64 {
+        let configured = self.config.ram_budget_bytes();
+        if self.pending_tasks.load(Ordering::SeqCst) > 0 {
+            return self.idle_ram_budget.load(Ordering::SeqCst).min(configured);
+        }
+        let budget = crate::memory_budget::live_ram_budget(configured, available_bytes());
+        self.idle_ram_budget.store(budget, Ordering::SeqCst);
+        budget
+    }
 }
 
 #[async_trait]

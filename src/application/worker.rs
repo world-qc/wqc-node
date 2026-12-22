@@ -61,7 +61,15 @@ async fn process_task(state: Arc<AppState>, result_sink: Arc<dyn ResultSink>, ta
         task.deadline_secs(),
         waited,
     ) {
-        Some(timeout) => execute_compute(&state.core_client, &task.request, timeout).await,
+        Some(timeout) => match crate::application::accept_task::check_free_memory(
+            &task.request,
+            &state.config,
+            crate::memory_budget::host_available_memory_bytes(),
+        ) {
+            Ok(()) => execute_compute(&state.core_client, &task.request, timeout).await,
+            // Memory taken since the bid: report it failed (no slash) rather than swap.
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        },
         // The orchestrator has given up on it; core would only delay the queue.
         None => Err(anyhow::anyhow!(
             "deadline passed after {}s in the node queue",
