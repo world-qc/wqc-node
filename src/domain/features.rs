@@ -61,6 +61,11 @@ pub const FEATURE_MEASURE_EXACT_MARGINAL: u32 = 1 << 15;
 /// grid point, so the orchestrator sends a task computed by v1 leaves only to nodes with this bit
 /// (docs `p2p-protocols.md` §4).
 pub const FEATURE_V1_PORTABLE_MATH: u32 = 1 << 16;
+/// This node's wqc-core contracts one slice of a network tree's `sliced` edges, snaps it to the
+/// slice grid and proves only the all-zero slice (wqc-core lists `NETWORK_EDGE_SLICE` in
+/// `GET /gates`). An older core drops `sliced` and contracts the whole network, so the
+/// orchestrator sends a sliced tree only to nodes with this bit (docs `p2p-protocols.md` §4).
+pub const FEATURE_NETWORK_EDGE_SLICE: u32 = 1 << 17;
 
 /// What this node proves as v2 (sv-stark) leaves. The other two need `proves`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -108,6 +113,9 @@ fn apply_gate_feature(features: &mut u32, gate: &str) {
         }
         "V1_PORTABLE_MATH" => {
             *features |= FEATURE_V1_PORTABLE_MATH;
+        }
+        "NETWORK_EDGE_SLICE" => {
+            *features |= FEATURE_NETWORK_EDGE_SLICE;
         }
         _ => {}
     }
@@ -362,6 +370,23 @@ mod tests {
         assert!(supports_required_features(newer, required));
     }
 
+    // A core that contracts one slice of a sliced network tree says so in its
+    // gate list; a node with an older core, which would contract the whole
+    // network instead, does not bid on a sliced tree.
+    #[test]
+    fn core_edge_slice_sets_its_bit() {
+        let older = features_from_gates(&["CNOT".into(), "NETWORK_GATE_SPLIT".into()]);
+        let newer = features_from_gates(&[
+            "CNOT".into(),
+            "NETWORK_EDGE_SLICE".into(),
+            "NETWORK_GATE_SPLIT".into(),
+        ]);
+        assert_eq!(newer, older | FEATURE_NETWORK_EDGE_SLICE);
+        let required = FEATURE_STANDARD_GATES | FEATURE_NETWORK_EDGE_SLICE;
+        assert!(!supports_required_features(older, required));
+        assert!(supports_required_features(newer, required));
+    }
+
     // The bit numbers are wire: the orchestrator asks for the same ones
     // (p2p-protocols.md §4), and nothing else would notice one side moving.
     #[test]
@@ -383,6 +408,7 @@ mod tests {
             ("sampling rng", FEATURE_SAMPLING_RNG, 14),
             ("measure exact marginal", FEATURE_MEASURE_EXACT_MARGINAL, 15),
             ("v1 portable math", FEATURE_V1_PORTABLE_MATH, 16),
+            ("network edge slice", FEATURE_NETWORK_EDGE_SLICE, 17),
         ] {
             assert_eq!(got, 1u32 << bit, "{name}");
         }

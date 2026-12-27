@@ -187,7 +187,13 @@ fn release_inflight(sub_task_id: &str) {
 /// proof winner the orchestrator picks at quorum — is asked for a bundle, and
 /// building one is as memory-hungry as the compute itself. The job sits idle
 /// until [`handle_pcs_request`] arrives, or is pruned once it clearly lost.
+/// A result without a STARK retains nothing.
 pub fn retain_after_result(state: Arc<AppState>, task: &ComputeTask, proof: &Proof) {
+    // A slice that is not the all-zero one of a sliced tree carries no STARK,
+    // so there is nothing for a PCS to bind to.
+    if proof.stark_proof_b64.is_empty() {
+        return;
+    }
     let orchestrator_pubkey = task.orchestrator_pubkey.clone();
     let sub_task_id = task.request.task_id.clone();
     let mut job = PendingPcsJob {

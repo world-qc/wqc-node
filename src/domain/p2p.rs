@@ -811,6 +811,7 @@ mod tests {
                     },
                 }],
                 peak_bytes: 32,
+                sliced: Vec::new(),
             }),
             ..bare
         };
@@ -854,6 +855,31 @@ mod tests {
         let body = serde_json::to_value(&forwarded).expect("request");
         assert_eq!(body["contraction_tree"]["kind"], "network");
         assert_eq!(body["contraction_tree"]["nodes"][1]["left"]["bra0"], 0);
+    }
+
+    /// A sliced network tree lists its edges after `peak_bytes`, the order the
+    /// orchestrator signs, and the node forwards them to its core.
+    #[test]
+    fn sliced_network_tree_round_trips_byte_for_byte() {
+        let tree_json = r#"{"kind":"network","nodes":[{"op":"contract","left":{"ket0":0},"right":{"gate":0}},{"op":"contract","left":{"bra0":0},"right":{"node":0}}],"peak_bytes":64,"sliced":[1]}"#;
+        let tree: ContractionTreeWire = serde_json::from_str(tree_json).expect("parse");
+        assert_eq!(tree.sliced, vec![1]);
+        assert_eq!(serde_json::to_string(&tree).unwrap(), tree_json);
+
+        let sub = SubTask {
+            task_id: "s".into(),
+            parent_task_id: "p".into(),
+            circuit_id: "c".into(),
+            qubit_count: 1,
+            original_qubit_count: 1,
+            slice_id: "0".into(),
+            contraction_tree: Some(tree),
+            ..Default::default()
+        };
+        let signed = serialize_dispatch_payload_v2(&sub).expect("tree");
+        assert!(contains(&signed, &marked(tree_json.as_bytes())));
+        let body = serde_json::to_value(sub.into_compute_request("peer")).expect("request");
+        assert_eq!(body["contraction_tree"]["sliced"], serde_json::json!([1]));
     }
 
     #[test]
