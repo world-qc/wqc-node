@@ -181,13 +181,23 @@ fn release_inflight(sub_task_id: &str) {
     set.remove(sub_task_id);
 }
 
+/// Whether a leaf PCS can bind to `proof`. A slice that is not the all-zero one
+/// of a sliced tree carries no STARK, so there is nothing to bind to.
+fn binds_a_pcs(proof: &Proof) -> bool {
+    !proof.stark_proof_b64.is_empty()
+}
+
 /// Retains the proof a leaf PCS would bind to after a successful result ACK.
 ///
 /// Proving is deliberately not started here. Only one node per slice — the
 /// proof winner the orchestrator picks at quorum — is asked for a bundle, and
 /// building one is as memory-hungry as the compute itself. The job sits idle
 /// until [`handle_pcs_request`] arrives, or is pruned once it clearly lost.
+/// A result without a STARK retains nothing.
 pub fn retain_after_result(state: Arc<AppState>, task: &ComputeTask, proof: &Proof) {
+    if !binds_a_pcs(proof) {
+        return;
+    }
     let orchestrator_pubkey = task.orchestrator_pubkey.clone();
     let sub_task_id = task.request.task_id.clone();
     let mut job = PendingPcsJob {
@@ -817,6 +827,15 @@ mod tests {
         let due = sweep_pending(&rows, now, &ttls).expect("sweep");
         assert_eq!(due.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1]);
         assert_eq!(*rows.deleted.lock().unwrap(), vec![2, 4]);
+    }
+
+    #[test]
+    fn a_result_without_a_stark_binds_no_pcs() {
+        let mut proof = placeholder_proof("s", "n", "0");
+        assert!(proof.stark_proof_b64.is_empty());
+        assert!(!binds_a_pcs(&proof));
+        proof.stark_proof_b64 = "AA==".into();
+        assert!(binds_a_pcs(&proof));
     }
 
     #[test]

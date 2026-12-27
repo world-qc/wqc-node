@@ -87,6 +87,10 @@ pub struct ContractionTreeWire {
     pub kind: Option<String>,
     pub nodes: Vec<ContractNodeWire>,
     pub peak_bytes: u64,
+    /// Network edges this sub-task fixes to its `n_<edge>` slice assignments, ascending.
+    /// Absent when the tree is not sliced; the field order is the signed bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sliced: Vec<u32>,
 }
 
 /// One `contract` node. `op` is `contract`.
