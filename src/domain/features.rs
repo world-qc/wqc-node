@@ -63,8 +63,9 @@ pub const FEATURE_MEASURE_EXACT_MARGINAL: u32 = 1 << 15;
 pub const FEATURE_V1_PORTABLE_MATH: u32 = 1 << 16;
 /// This node's wqc-core contracts one slice of a network tree's `sliced` edges, snaps it to the
 /// slice grid and proves only the all-zero slice (wqc-core lists `NETWORK_EDGE_SLICE` in
-/// `GET /gates`). An older core drops `sliced` and contracts the whole network, so the
-/// orchestrator sends a sliced tree only to nodes with this bit (docs `p2p-protocols.md` §4).
+/// `GET /gates`). An older core drops `sliced` and refuses the slice's `n_<edge>` assignments
+/// (400), so the orchestrator sends a sliced tree only to nodes with this bit (docs
+/// `p2p-protocols.md` §4).
 pub const FEATURE_NETWORK_EDGE_SLICE: u32 = 1 << 17;
 
 /// What this node proves as v2 (sv-stark) leaves. The other two need `proves`.
