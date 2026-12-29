@@ -39,7 +39,8 @@ async fn main() -> anyhow::Result<()> {
 
     let core_client = Arc::new(WqcCoreClient::new(
         &config.core_url,
-        Duration::from_secs(config.compute_timeout_secs),
+        // The worker sets each sub-task's own timeout; this is only the longest.
+        Duration::from_secs(config.compute_timeout_secs.max(config.cproof_timeout_secs)),
         Duration::from_secs(config.pcs_timeout_secs),
     ));
     if !core_client.wait_until_up(Duration::from_secs(120)).await {
@@ -98,7 +99,7 @@ async fn main() -> anyhow::Result<()> {
         // Restored work occupies the worker like new work.
         shared_state.work.lock().expect("work ledger").hold(
             &task.request.task_id,
-            task.request.parent_task_id.as_deref(),
+            task.request.bid_task_id().as_deref(),
             task.budget.as_ref(),
         );
         worker::watch_queue_deadline(shared_state.clone(), &task);

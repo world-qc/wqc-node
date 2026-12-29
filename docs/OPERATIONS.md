@@ -85,6 +85,7 @@ cargo run --release
 | `WQC_TESTNET_NODE_KEY` | — | **Public testnet:** Node Key from the dashboard (`nk_…`). Derives operator identity and `operator_sig` on bids. Without it, bids are rejected. |
 | `WQC_MAX_MEMORY_GB` | unset = host−reserve | WQC RAM budget (GiB). Unset/empty → **host total − reserve** (1 GiB if host < 16 GiB, else 2 GiB; see `memory_budget.rs`). Explicit values are capped the same way. With WebGPU, effective bid budget = `min(RAM, VRAM−1 GiB)`. Derives dense max qubits (`2^n × 16` bytes) and scalar `max_mps_qubits` (`N · 128² · 32` bytes within 80% of the budget). Nodes with `< 10` dense max qubits never bid (`NETWORK_MIN_QUBITS`). |
 | `WQC_COMPUTE_TIMEOUT_SECS` | `300` | Per-request timeout to core. A task that announces a shorter deadline uses that instead. |
+| `WQC_CPROOF_TIMEOUT_SECS` | `1800` | The same for a contraction proof job (bit 18), and what its bids are judged against. |
 | `WQC_WORK_BUDGET_MARGIN` | `0.5` | Share of `min(deadline, WQC_COMPUTE_TIMEOUT_SECS)` announced work may use, queue included. |
 | `WQC_WORK_OVERHEAD_SECS` | `5` | Proving and transfer time added to every work estimate. |
 | `WQC_WORK_UNKNOWN_SECS` | `30` | What each held sub-task without announced work counts toward the queue. |

@@ -47,6 +47,9 @@ pub struct NodeConfig {
     /// [`NodeConfig::with_ram_budget`] derives `sv_max_rows` from them again.
     pub sv_rates: Option<SvRates>,
     pub compute_timeout_secs: u64,
+    /// `WQC_CPROOF_TIMEOUT_SECS`: the compute timeout of a contraction proof job, which may
+    /// run up to its 30-minute deadline (docs `zk-STARK.md` §6.8). 1800 s by default.
+    pub cproof_timeout_secs: u64,
     /// Core's contraction rates from `/sysinfo`; `None` for an older core,
     /// and then the node does not bid on announced work.
     pub tn_rates: Option<TnRates>,
@@ -184,7 +187,20 @@ fn url_origin(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| format!("{scheme}://{host}"))
 }
 
+/// The default `WQC_CPROOF_TIMEOUT_SECS`: a proof job's longest deadline.
+pub const DEFAULT_CPROOF_TIMEOUT_SECS: u64 = 1800;
+
 impl NodeConfig {
+    /// The compute timeout this node keeps for a sub-task: `cproof_timeout_secs` for a
+    /// contraction proof job, `compute_timeout_secs` for any other.
+    pub fn own_timeout_secs(&self, cproof: bool) -> u64 {
+        if cproof {
+            self.cproof_timeout_secs
+        } else {
+            self.compute_timeout_secs
+        }
+    }
+
     /// Where the admin HTTP API listens: `WQC_HTTP_HOST` and `WQC_HTTP_PORT`.
     pub fn http_bind_addr(&self) -> std::net::SocketAddr {
         std::net::SocketAddr::new(self.http_host, self.http_port)
@@ -205,6 +221,10 @@ impl NodeConfig {
             .unwrap_or_else(|_| "300".to_string())
             .parse()
             .context("WQC_COMPUTE_TIMEOUT_SECS must be a valid positive integer")?;
+        let cproof_timeout_secs = env::var("WQC_CPROOF_TIMEOUT_SECS")
+            .unwrap_or_else(|_| DEFAULT_CPROOF_TIMEOUT_SECS.to_string())
+            .parse()
+            .context("WQC_CPROOF_TIMEOUT_SECS must be a valid positive integer")?;
         let work_budget_margin: f64 = env::var("WQC_WORK_BUDGET_MARGIN")
             .unwrap_or_else(|_| "0.5".to_string())
             .parse()
@@ -322,6 +342,7 @@ impl NodeConfig {
             vram_budget_bytes: None,
             sv_rates: None,
             compute_timeout_secs,
+            cproof_timeout_secs,
             tn_rates: None,
             sv_max_rows: 0,
             max_bond_dim: 0,

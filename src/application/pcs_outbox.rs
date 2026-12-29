@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::application::pcs_open_call::{cached_open_call, clear_cached_open_call};
 use crate::application::state::AppState;
-use crate::domain::models::{ComputeTask, Proof, PublicInputs};
+use crate::domain::models::{ComputeRequest, ComputeTask, Proof, PublicInputs};
 use crate::domain::pcs::{OpenCallPcsSource, PcsRequest, PendingPcsJob};
 use crate::domain::result::MAX_LARGE_BODY;
 use crate::infra::cas_client;
@@ -182,9 +182,10 @@ fn release_inflight(sub_task_id: &str) {
 }
 
 /// Whether a leaf PCS can bind to `proof`. A slice that is not the all-zero one
-/// of a sliced tree carries no STARK, so there is nothing to bind to.
-fn binds_a_pcs(proof: &Proof) -> bool {
-    !proof.stark_proof_b64.is_empty()
+/// of a sliced tree carries no STARK, so there is nothing to bind to. A contraction
+/// proof job's bytes are no STARK either: the orchestrator verifies them as they are.
+fn binds_a_pcs(request: &ComputeRequest, proof: &Proof) -> bool {
+    request.cproof.is_none() && !proof.stark_proof_b64.is_empty()
 }
 
 /// Retains the proof a leaf PCS would bind to after a successful result ACK.
@@ -195,7 +196,7 @@ fn binds_a_pcs(proof: &Proof) -> bool {
 /// until [`handle_pcs_request`] arrives, or is pruned once it clearly lost.
 /// A result without a STARK retains nothing.
 pub fn retain_after_result(state: Arc<AppState>, task: &ComputeTask, proof: &Proof) {
-    if !binds_a_pcs(proof) {
+    if !binds_a_pcs(&task.request, proof) {
         return;
     }
     let orchestrator_pubkey = task.orchestrator_pubkey.clone();
@@ -831,11 +832,24 @@ mod tests {
 
     #[test]
     fn a_result_without_a_stark_binds_no_pcs() {
+        let mut request: ComputeRequest = serde_json::from_value(serde_json::json!({
+            "task_id": "s", "parent_task_id": "p", "circuit_id": "c", "node_id": "n",
+            "qubit_count": 1, "original_qubit_count": 1, "slice_id": "0",
+            "slice_assignments": [], "circuit": [], "required_votes": 1,
+        }))
+        .expect("request");
         let mut proof = placeholder_proof("s", "n", "0");
         assert!(proof.stark_proof_b64.is_empty());
-        assert!(!binds_a_pcs(&proof));
+        assert!(!binds_a_pcs(&request, &proof));
         proof.stark_proof_b64 = "AA==".into();
-        assert!(binds_a_pcs(&proof));
+        assert!(binds_a_pcs(&request, &proof));
+        request.cproof = Some(crate::domain::models::CproofRequest {
+            task_id: "p".into(),
+            m: 3,
+            j_first: 0,
+            j_count: 3,
+        });
+        assert!(!binds_a_pcs(&request, &proof));
     }
 
     #[test]

@@ -188,6 +188,18 @@ fn check_sv_segment(
     Ok(())
 }
 
+/// A contraction proof job runs only on a core that proves contractions: an older core ignores
+/// `cproof` and returns the slice's contraction, which the orchestrator refuses as a proof and
+/// slashes. Bids already skip such a node (bit 18); this guards a dispatch that reaches it anyway.
+fn check_cproof(has_cproof: bool, supported_gates: &[String]) -> Result<(), AcceptTaskError> {
+    if has_cproof && !supported_gates.iter().any(|g| g == "CONTRACTION_PROOF") {
+        return Err(AcceptTaskError::Validation(
+            "cproof, but this node's core does not prove contractions".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn accept_compute_task(
     state: &Arc<AppState>,
     mut request: ComputeRequest,
@@ -201,6 +213,7 @@ pub async fn accept_compute_task(
         request.sv_leaf_rows,
         state.config.sv_segments,
     )?;
+    check_cproof(request.cproof.is_some(), &state.supported_gates)?;
 
     validate_circuit_logic(
         &request.circuit,
@@ -253,7 +266,7 @@ pub async fn accept_compute_task(
     let sub_task_id = task.request.task_id.clone();
     state.work.lock().expect("work ledger").hold(
         &sub_task_id,
-        task.request.parent_task_id.as_deref(),
+        task.request.bid_task_id().as_deref(),
         task.budget.as_ref(),
     );
     let watched = task.clone();
@@ -305,6 +318,7 @@ mod tests {
                 security_level: String::new(),
                 sv_leaf_rows: None,
                 sv_segment: None,
+                cproof: None,
             },
             orchestrator_pubkey: "orch-pubkey".to_string(),
             budget: None,
@@ -379,6 +393,15 @@ mod tests {
         assert!(check_sv_segment(true, None, true).is_err());
         assert!(check_sv_segment(true, Some(0), true).is_err());
         assert!(check_sv_segment(true, Some(1 << 10), false).is_err());
+    }
+
+    #[test]
+    fn refuses_a_proof_job_without_contraction_proofs() {
+        let older = vec!["H".to_string()];
+        let newer = vec!["H".to_string(), "CONTRACTION_PROOF".to_string()];
+        assert!(check_cproof(false, &older).is_ok());
+        assert!(check_cproof(true, &newer).is_ok());
+        assert!(check_cproof(true, &older).is_err());
     }
 
     #[test]
@@ -469,6 +492,7 @@ mod tests {
             vram_budget_bytes: None,
             sv_rates: None,
             compute_timeout_secs: 300,
+            cproof_timeout_secs: 1800,
             tn_rates: None,
             sv_max_rows: 0,
             max_bond_dim: 0,
@@ -538,6 +562,14 @@ mod tests {
     }
 
     // The worker starts a sub-task only if it fits what free memory leaves now.
+    /// A proof job keeps the node's proof timeout, any other sub-task its compute timeout.
+    #[test]
+    fn a_proof_job_keeps_the_proof_timeout() {
+        let config = test_config();
+        assert_eq!(config.own_timeout_secs(true), 1800);
+        assert_eq!(config.own_timeout_secs(false), 300);
+    }
+
     #[test]
     fn a_sub_task_over_the_free_memory_is_not_started() {
         const GIB: u64 = 1 << 30;

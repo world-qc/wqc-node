@@ -9,6 +9,7 @@ use tokio::sync::Mutex;
 use crate::application::state::AppState;
 use crate::config::NodeConfig;
 use crate::domain::bid;
+use crate::domain::models::is_cproof_announcement;
 use crate::domain::p2p::TaskAnnouncement;
 use crate::domain::work::BudgetPolicy;
 use crate::infra::geoip;
@@ -65,7 +66,8 @@ impl BidClient {
                 rates,
                 overhead_secs: config.work_overhead_secs,
                 margin: config.work_budget_margin,
-                own_timeout_secs: config.compute_timeout_secs,
+                own_timeout_secs: config
+                    .own_timeout_secs(is_cproof_announcement(&announcement.task_id)),
                 unknown_secs: config.work_unknown_secs,
             };
             let deadline_secs = announcement.deadline_secs.unwrap_or(0);

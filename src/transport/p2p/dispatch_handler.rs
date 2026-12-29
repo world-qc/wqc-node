@@ -30,11 +30,10 @@ pub async fn handle_dispatch_stream(
     let deadline_secs =
         (message.sub_task.deadline_secs > 0).then_some(message.sub_task.deadline_secs);
     let request = message.sub_task.into_compute_request(&config.peer_id);
-    let budget = state
-        .work
-        .lock()
-        .expect("work ledger")
-        .budget(&parent_task_id);
+    let bid_task_id = request
+        .bid_task_id()
+        .unwrap_or_else(|| parent_task_id.clone());
+    let budget = state.work.lock().expect("work ledger").budget(&bid_task_id);
 
     accept_task::accept_compute_task(&state, request, orchestrator_pubkey, budget, deadline_secs)
         .await

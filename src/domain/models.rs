@@ -65,6 +65,40 @@ pub struct ComputeRequest {
     /// With `sv_leaf_rows`: the segment of the (whole) circuit this sub-task proves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sv_segment: Option<SvSegment>,
+    /// A contraction proof job; core proves it instead of contracting the slice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cproof: Option<CproofRequest>,
+}
+
+/// Core's `cproof` field: the job's primes and the parent task the proof binds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CproofRequest {
+    pub task_id: String,
+    pub m: u16,
+    pub j_first: u16,
+    pub j_count: u16,
+}
+
+/// What a proof job's announcement adds to its parent task id: its bids are for
+/// `<task_id>:cproof` (docs `p2p-protocols.md` §6.2).
+pub const CPROOF_ANNOUNCEMENT_SUFFIX: &str = ":cproof";
+
+/// Whether an announcement is a task's proof jobs: its bids are judged against
+/// `WQC_CPROOF_TIMEOUT_SECS` rather than the compute timeout.
+pub fn is_cproof_announcement(task_id: &str) -> bool {
+    task_id.ends_with(CPROOF_ANNOUNCEMENT_SUFFIX)
+}
+
+impl ComputeRequest {
+    /// The announcement this sub-task was bid on: its parent task, or a proof job's
+    /// `<parent>:cproof`. Its bid's budget and reservation are kept under it.
+    pub fn bid_task_id(&self) -> Option<String> {
+        let parent = self.parent_task_id.as_deref()?;
+        Some(match self.cproof {
+            Some(_) => format!("{parent}{CPROOF_ANNOUNCEMENT_SUFFIX}"),
+            None => parent.to_string(),
+        })
+    }
 }
 
 /// A segment of a circuit too deep for one v2 leaf (`wqc_sv_stark::segment`): the circuit is

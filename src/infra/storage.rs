@@ -753,6 +753,7 @@ mod tests {
                 security_level: String::new(),
                 sv_leaf_rows: None,
                 sv_segment: None,
+                cproof: None,
             },
             orchestrator_pubkey: "orch-pubkey".to_string(),
             budget: None,
