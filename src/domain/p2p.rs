@@ -91,6 +91,19 @@ pub struct SubTask {
     /// slack. 0 when absent: the orchestrator sends it only to nodes with capability bit 11.
     #[serde(default)]
     pub deadline_secs: u32,
+    /// A contraction proof job: the primes of this slice's proof it proves, on the proof tree
+    /// in `contraction_tree` (docs `p2p-protocols.md` §6.2). Sent only to nodes with
+    /// capability bit 18.
+    #[serde(default)]
+    pub cproof: Option<CproofDispatch>,
+}
+
+/// The `cproof` field of a dispatch: primes `j_first .. j_first + j_count` of `m`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct CproofDispatch {
+    pub m: u16,
+    pub j_first: u16,
+    pub j_count: u16,
 }
 
 /// Mirrors orchestrator `bid.SerializeAnnouncementPayload` byte layout exactly.
@@ -258,6 +271,14 @@ pub fn serialize_dispatch_payload_v2(sub_task: &SubTask) -> Result<Vec<u8>, Stri
                 payload.extend_from_slice(&p.to_bits().to_be_bytes());
             }
         }
+    }
+
+    // Omitted when absent, so every other dispatch keeps its bytes.
+    if let Some(job) = &sub_task.cproof {
+        payload.push(1);
+        payload.extend_from_slice(&job.m.to_be_bytes());
+        payload.extend_from_slice(&job.j_first.to_be_bytes());
+        payload.extend_from_slice(&job.j_count.to_be_bytes());
     }
 
     Ok(payload)
@@ -507,6 +528,12 @@ pub(crate) fn verify_orchestrator_signature(
 
 impl SubTask {
     pub fn into_compute_request(self, peer_id: &str) -> crate::domain::models::ComputeRequest {
+        let cproof = self.cproof.map(|job| crate::domain::models::CproofRequest {
+            task_id: self.parent_task_id.clone(),
+            m: job.m,
+            j_first: job.j_first,
+            j_count: job.j_count,
+        });
         crate::domain::models::ComputeRequest {
             task_id: self.task_id,
             parent_task_id: Some(self.parent_task_id),
@@ -555,6 +582,7 @@ impl SubTask {
             security_level: self.security_level,
             sv_leaf_rows: (self.sv_leaf_rows > 0).then_some(self.sv_leaf_rows),
             sv_segment: self.sv_segment,
+            cproof,
         }
     }
 }
@@ -1077,6 +1105,48 @@ mod tests {
         want.extend_from_slice(&[1, 2]); // noise, readout_error only
         want.extend_from_slice(&0.25f64.to_bits().to_be_bytes());
         assert_eq!(serialize_dispatch_payload_v2(&sub).unwrap(), want);
+    }
+
+    /// A proof job's `cproof` follows every other field, and only when present: a dispatch
+    /// without it keeps its bytes. Core gets the parent task with the primes.
+    #[test]
+    fn dispatch_v2_appends_the_cproof_job() {
+        let json = concat!(
+            r#"{"task_id":"s","parent_task_id":"p","circuit_id":"c","qubit_count":1,"#,
+            r#""original_qubit_count":1,"slice_id":"0","required_votes":1,"#,
+            r#""cproof":{"m":300,"j_first":2,"j_count":7}}"#
+        );
+        let job: SubTask = serde_json::from_str(json).expect("job");
+        assert_eq!(
+            job.cproof,
+            Some(CproofDispatch {
+                m: 300,
+                j_first: 2,
+                j_count: 7
+            })
+        );
+        let plain = SubTask {
+            cproof: None,
+            ..job.clone()
+        };
+        let mut want = serialize_dispatch_payload_v2(&plain).unwrap();
+        want.extend_from_slice(&[1, 0x01, 0x2c, 0, 2, 0, 7]);
+        assert_eq!(serialize_dispatch_payload_v2(&job).unwrap(), want);
+
+        let request = job.into_compute_request("peer");
+        assert_eq!(
+            request.cproof,
+            Some(crate::domain::models::CproofRequest {
+                task_id: "p".into(),
+                m: 300,
+                j_first: 2,
+                j_count: 7
+            })
+        );
+        let body = serde_json::to_value(&request).unwrap();
+        assert_eq!(body["cproof"]["task_id"], "p");
+        let body = serde_json::to_value(plain.into_compute_request("peer")).unwrap();
+        assert!(body.get("cproof").is_none());
     }
 
     /// One signature fits one dispatch: fields that the v1 layout could not tell apart differ.

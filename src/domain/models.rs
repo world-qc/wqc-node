@@ -65,6 +65,18 @@ pub struct ComputeRequest {
     /// With `sv_leaf_rows`: the segment of the (whole) circuit this sub-task proves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sv_segment: Option<SvSegment>,
+    /// A contraction proof job; core proves it instead of contracting the slice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cproof: Option<CproofRequest>,
+}
+
+/// Core's `cproof` field: the job's primes and the parent task the proof binds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CproofRequest {
+    pub task_id: String,
+    pub m: u16,
+    pub j_first: u16,
+    pub j_count: u16,
 }
 
 /// A segment of a circuit too deep for one v2 leaf (`wqc_sv_stark::segment`): the circuit is
