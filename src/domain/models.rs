@@ -79,6 +79,28 @@ pub struct CproofRequest {
     pub j_count: u16,
 }
 
+/// What a proof job's announcement adds to its parent task id: its bids are for
+/// `<task_id>:cproof` (docs `p2p-protocols.md` §6.2).
+pub const CPROOF_ANNOUNCEMENT_SUFFIX: &str = ":cproof";
+
+/// Whether an announcement is a task's proof jobs: its bids are judged against
+/// `WQC_CPROOF_TIMEOUT_SECS` rather than the compute timeout.
+pub fn is_cproof_announcement(task_id: &str) -> bool {
+    task_id.ends_with(CPROOF_ANNOUNCEMENT_SUFFIX)
+}
+
+impl ComputeRequest {
+    /// The announcement this sub-task was bid on: its parent task, or a proof job's
+    /// `<parent>:cproof`. Its bid's budget and reservation are kept under it.
+    pub fn bid_task_id(&self) -> Option<String> {
+        let parent = self.parent_task_id.as_deref()?;
+        Some(match self.cproof {
+            Some(_) => format!("{parent}{CPROOF_ANNOUNCEMENT_SUFFIX}"),
+            None => parent.to_string(),
+        })
+    }
+}
+
 /// A segment of a circuit too deep for one v2 leaf (`wqc_sv_stark::segment`): the circuit is
 /// cut at `cuts` (indices into its unitary gates) and this sub-task proves segment `index`,
 /// the last one (the tail).

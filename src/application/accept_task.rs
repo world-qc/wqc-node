@@ -253,7 +253,7 @@ pub async fn accept_compute_task(
     let sub_task_id = task.request.task_id.clone();
     state.work.lock().expect("work ledger").hold(
         &sub_task_id,
-        task.request.parent_task_id.as_deref(),
+        task.request.bid_task_id().as_deref(),
         task.budget.as_ref(),
     );
     let watched = task.clone();
@@ -470,6 +470,7 @@ mod tests {
             vram_budget_bytes: None,
             sv_rates: None,
             compute_timeout_secs: 300,
+            cproof_timeout_secs: 1800,
             tn_rates: None,
             sv_max_rows: 0,
             max_bond_dim: 0,
@@ -539,6 +540,14 @@ mod tests {
     }
 
     // The worker starts a sub-task only if it fits what free memory leaves now.
+    /// A proof job keeps the node's proof timeout, any other sub-task its compute timeout.
+    #[test]
+    fn a_proof_job_keeps_the_proof_timeout() {
+        let config = test_config();
+        assert_eq!(config.own_timeout_secs(true), 1800);
+        assert_eq!(config.own_timeout_secs(false), 300);
+    }
+
     #[test]
     fn a_sub_task_over_the_free_memory_is_not_started() {
         const GIB: u64 = 1 << 30;

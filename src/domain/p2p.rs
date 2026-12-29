@@ -1145,7 +1145,13 @@ mod tests {
         );
         let body = serde_json::to_value(&request).unwrap();
         assert_eq!(body["cproof"]["task_id"], "p");
-        let body = serde_json::to_value(plain.into_compute_request("peer")).unwrap();
+        // Its bid was for the parent's proof announcement.
+        assert_eq!(request.bid_task_id().as_deref(), Some("p:cproof"));
+        assert!(crate::domain::models::is_cproof_announcement("p:cproof"));
+        assert!(!crate::domain::models::is_cproof_announcement("p"));
+        let plain = plain.into_compute_request("peer");
+        assert_eq!(plain.bid_task_id().as_deref(), Some("p"));
+        let body = serde_json::to_value(plain).unwrap();
         assert!(body.get("cproof").is_none());
     }
 

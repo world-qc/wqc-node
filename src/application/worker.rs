@@ -57,7 +57,7 @@ async fn process_task(state: Arc<AppState>, result_sink: Arc<dyn ResultSink>, ta
         std::time::Duration::from_millis(unix_now_ms().saturating_sub(task.accepted_at_ms))
     };
     let outcome = match compute_timeout(
-        state.config.compute_timeout_secs,
+        state.config.own_timeout_secs(task.request.cproof.is_some()),
         task.deadline_secs(),
         waited,
     ) {

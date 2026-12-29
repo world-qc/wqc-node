@@ -122,6 +122,7 @@ mod tests {
             vram_budget_bytes: None,
             sv_rates: None,
             compute_timeout_secs: 300,
+            cproof_timeout_secs: 1800,
             tn_rates: None,
             sv_max_rows: 0,
             max_bond_dim: 0,
