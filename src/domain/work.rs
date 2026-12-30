@@ -170,6 +170,24 @@ impl WorkLedger {
         Ok(budget)
     }
 
+    /// Judges an announcement without `work`: it counts `unknown_secs` and
+    /// has no deadline, so the queue plus that must fit `margin ·
+    /// own_timeout_secs`. Returns the expected total when it does not.
+    /// Nothing is recorded: such a sub-task counts `unknown_secs` once held.
+    pub fn decide_unpriced(
+        &self,
+        margin: f64,
+        own_timeout_secs: u64,
+        unknown_secs: f64,
+        now: Instant,
+    ) -> Result<(), f64> {
+        let total = self.queued_secs(now, unknown_secs) + unknown_secs;
+        if total > margin * own_timeout_secs as f64 {
+            return Err(total);
+        }
+        Ok(())
+    }
+
     /// The budget this node bid with on `parent_task_id`, if any.
     pub fn budget(&self, parent_task_id: &str) -> Option<Budget> {
         self.announced.get(parent_task_id).map(|(b, _)| *b)
@@ -377,5 +395,43 @@ mod tests {
             None
         );
         assert!(TnRates::from_sysinfo(Some(5.7e-11), Some(3.3e-10)).is_some());
+    }
+
+    // Testnet, 2026-12-30: a node 3 minutes into a contraction proof job it
+    // expected to take 525 s bid on a keepalive without work, held it behind
+    // the job and reported it failed at its 75 s deadline.
+    #[test]
+    fn a_bid_without_work_waits_for_the_queue_too() {
+        let now = Instant::now();
+        let mut ledger = WorkLedger::default();
+        assert_eq!(ledger.decide_unpriced(0.5, 300, 30.0, now), Ok(()));
+
+        ledger.hold(
+            "short",
+            None,
+            Some(&Budget {
+                deadline_secs: 75,
+                expected_secs: 20.0,
+            }),
+        );
+        assert_eq!(ledger.decide_unpriced(0.5, 300, 30.0, now), Ok(()));
+
+        ledger.hold(
+            "p:cproof:0:0:1",
+            Some("p:cproof"),
+            Some(&Budget {
+                deadline_secs: 1426,
+                expected_secs: 525.0,
+            }),
+        );
+        assert!(ledger.start("p:cproof:0:0:1", now));
+        let later = now + std::time::Duration::from_secs(180);
+        let total = ledger
+            .decide_unpriced(0.5, 300, 30.0, later)
+            .expect_err("bid behind a proof job");
+        assert!(total > 150.0, "{total}");
+
+        ledger.release("p:cproof:0:0:1");
+        assert_eq!(ledger.decide_unpriced(0.5, 300, 30.0, later), Ok(()));
     }
 }
