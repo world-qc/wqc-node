@@ -60,14 +60,15 @@ impl BidClient {
             );
             return Ok(());
         }
+        let own_timeout_secs =
+            config.own_timeout_secs(is_cproof_announcement(&announcement.task_id));
         // Bit 4 is set only with rates, so announced work always has them here.
         if let (Some(work), Some(rates)) = (announcement.work, config.tn_rates) {
             let policy = BudgetPolicy {
                 rates,
                 overhead_secs: config.work_overhead_secs,
                 margin: config.work_budget_margin,
-                own_timeout_secs: config
-                    .own_timeout_secs(is_cproof_announcement(&announcement.task_id)),
+                own_timeout_secs,
                 unknown_secs: config.work_unknown_secs,
             };
             let deadline_secs = announcement.deadline_secs.unwrap_or(0);
@@ -86,6 +87,30 @@ impl BidClient {
                     policy.margin,
                     deadline_secs,
                     policy.own_timeout_secs
+                );
+                return Ok(());
+            }
+        } else {
+            // Without work, the sub-task still waits behind the queue: a long
+            // one (a contraction proof job) would hold it past its deadline.
+            let decision = self
+                .state
+                .work
+                .lock()
+                .expect("work ledger")
+                .decide_unpriced(
+                    config.work_budget_margin,
+                    own_timeout_secs,
+                    config.work_unknown_secs,
+                    Instant::now(),
+                );
+            if let Err(expected) = decision {
+                tracing::info!(
+                    "[P2P Bid] Skipping task_id={} (no work; expected {:.0}s with queue, past {:.2} of timeout {}s)",
+                    announcement.task_id,
+                    expected,
+                    config.work_budget_margin,
+                    own_timeout_secs
                 );
                 return Ok(());
             }
